@@ -7,7 +7,7 @@ import {
   transition,
 } from './chunk-machine.js';
 import { createDiagnostics, isDevelopment } from './diagnostics.js';
-import { notifyAll, reportUncaught } from './listeners.js';
+import { callIsolated, notifyAll, reportUncaught } from './listeners.js';
 import { createPacer, normalizePaintIntervalMs } from './pacer.js';
 import {
   type YieldStrategy,
@@ -76,10 +76,14 @@ export interface DeferredTaskOptions<T> {
    * Called every time a segment-batch ends and the task is about to yield,
    * with how long that slice ran and how many segments are done so far.
    * Ships in the production build — see the identical option on
-   * `createChunkScheduler` for why.
+   * `createChunkScheduler` for why. If it throws, the error is reported as
+   * uncaught and the task carries on.
    */
   readonly onSlice?: (durationMs: number, segmentsDone: number) => void;
-  /** Called right after each yield resolves and work is about to resume. Pairs with `onSlice`. */
+  /**
+   * Called right after each yield resolves and work is about to resume.
+   * Pairs with `onSlice`, and is isolated from the task the same way.
+   */
   readonly onYield?: () => void;
 }
 
@@ -411,7 +415,7 @@ export function createDeferredTask<T>(options: DeferredTaskOptions<T>): Deferred
 
         if (checkedAt - sliceStartedAt >= timeSliceMs || inputPending()) {
           if (isDevelopment) diagnostics.sliceEnded(checkedAt, segment);
-          onSlice?.(checkedAt - sliceStartedAt, segment);
+          callIsolated(onSlice, checkedAt - sliceStartedAt, segment);
           await pacer.yield();
           // Cancelled during the yield: back to the top, which returns the
           // generator (running its `finally` blocks) — and skips the
@@ -419,7 +423,7 @@ export function createDeferredTask<T>(options: DeferredTaskOptions<T>): Deferred
           if (machineState.status === 'cancelled') continue;
           notify();
           sliceStartedAt = now();
-          onYield?.();
+          callIsolated(onYield);
           if (isDevelopment) diagnostics.resumed(sliceStartedAt, segment);
         }
       }

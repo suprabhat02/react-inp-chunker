@@ -172,11 +172,15 @@ export function useChunkedTask<T, R>(
     label,
   } = options ?? {};
 
-  // Stable identity, always runs the latest processItem/onItem passed this
-  // render — the React-Compiler-safe replacement for a ref mutated during
-  // render. Effect Events are meant to be called from inside an effect
-  // (here: from the scheduler's async loop, which the effect below owns),
-  // never during render itself.
+  // Effect Events: each always runs the processItem/onItem/... passed in the
+  // latest committed render — the React-Compiler-safe replacement for a ref
+  // mutated during render. The engine keeps the functions it was handed when
+  // the effect ran, and that is enough: React's native useEffectEvent gives
+  // a new function identity every render, but every one of them calls the
+  // latest callback (and the fallback for older React keeps one identity
+  // that does the same). Effect Events are meant to be called from inside
+  // an effect (here: from the scheduler's async loop, which the effect below
+  // owns), never during render itself.
   const stableProcessItem = useEffectEvent((item: T, index: number) =>
     processItem(item, index),
   );
@@ -238,10 +242,10 @@ export function useChunkedTask<T, R>(
       controller.replace(null);
     };
     // stableProcessItem/stableOnItem/stableOnError/stableOnSlice/stableOnYield
-    // are Effect Events: stable by construction, intentionally excluded
-    // from the reactive dependency set
-    // (that's the whole point of useEffectEvent) rather than omitted by
-    // oversight.
+    // are Effect Events: intentionally excluded from the reactive
+    // dependency set (that's the whole point of useEffectEvent) rather than
+    // omitted by oversight. Their identity may change per render; what they
+    // call never goes stale.
   }, [
     items,
     timeSliceMs,

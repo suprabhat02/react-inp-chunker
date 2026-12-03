@@ -20,6 +20,24 @@ export function notifyAll(listeners: ReadonlySet<() => void>): void {
   }
 }
 
+/**
+ * Calls an optional telemetry callback — `onSlice`, `onYield` — isolating
+ * the task from it. A throwing callback is reported, the same as a throwing
+ * subscriber, and the work carries on: a bug in the code that *measures* a
+ * task must never be the thing that ends it.
+ */
+export function callIsolated<Args extends readonly unknown[]>(
+  callback: ((...args: Args) => void) | undefined,
+  ...args: Args
+): void {
+  if (callback === undefined) return;
+  try {
+    callback(...args);
+  } catch (error) {
+    reportUncaught(error);
+  }
+}
+
 interface ReportErrorGlobal {
   readonly reportError?: unknown;
 }

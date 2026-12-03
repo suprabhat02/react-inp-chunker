@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { notifyAll } from '../../src/core/listeners.js';
+import { callIsolated, notifyAll } from '../../src/core/listeners.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -53,5 +53,31 @@ describe('notifyAll()', () => {
     expect(() => {
       queued[0]?.();
     }).toThrow(boom);
+  });
+});
+
+describe('callIsolated()', () => {
+  it('does nothing for a missing callback', () => {
+    expect(() => {
+      callIsolated(undefined, 1, 2);
+    }).not.toThrow();
+  });
+
+  it('passes its arguments through', () => {
+    const seen: unknown[] = [];
+    callIsolated((a: number, b: string) => seen.push(a, b), 1, 'x');
+    expect(seen).toEqual([1, 'x']);
+  });
+
+  it('reports a throw instead of propagating it', () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal('reportError', (error: unknown) => reported.push(error));
+    const boom = new Error('telemetry bug');
+    expect(() => {
+      callIsolated(() => {
+        throw boom;
+      });
+    }).not.toThrow();
+    expect(reported).toEqual([boom]);
   });
 });

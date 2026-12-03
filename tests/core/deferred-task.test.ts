@@ -790,3 +790,42 @@ describe('createDeferredTask() — the abort reason thrown after cancelling', ()
     expect(reported).toEqual([]);
   });
 });
+
+describe('createDeferredTask() — throwing telemetry callbacks', () => {
+  function* segments(n: number): DeferredGenerator<number> {
+    for (let i = 0; i < n; i++) yield;
+    return n;
+  }
+
+  it('reports a throwing onSlice and finishes the work anyway', async () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal('reportError', (error: unknown) => reported.push(error));
+    const task = createDeferredTask({
+      task: () => segments(20),
+      timeSliceMs: 0.0001,
+      onSlice: () => {
+        throw new Error('telemetry bug');
+      },
+    });
+    task.start();
+    const result = await task.settled;
+    expect(result).toEqual({ status: 'done', value: 20 });
+    expect(reported.length).toBeGreaterThan(0);
+  });
+
+  it('reports a throwing onYield and finishes the work anyway', async () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal('reportError', (error: unknown) => reported.push(error));
+    const task = createDeferredTask({
+      task: () => segments(20),
+      timeSliceMs: 0.0001,
+      onYield: () => {
+        throw new Error('telemetry bug');
+      },
+    });
+    task.start();
+    const result = await task.settled;
+    expect(result).toEqual({ status: 'done', value: 20 });
+    expect(reported.length).toBeGreaterThan(0);
+  });
+});

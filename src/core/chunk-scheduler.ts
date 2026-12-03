@@ -7,7 +7,7 @@ import {
   transition,
 } from './chunk-machine.js';
 import { createDiagnostics, isDevelopment } from './diagnostics.js';
-import { notifyAll, reportUncaught } from './listeners.js';
+import { callIsolated, notifyAll, reportUncaught } from './listeners.js';
 import { createPacer, normalizePaintIntervalMs } from './pacer.js';
 import {
   type YieldStrategy,
@@ -18,6 +18,14 @@ import {
 } from './scheduler.js';
 
 export interface ChunkSchedulerOptions<T, R> {
+  /**
+   * The items to process. Read in place, not copied, so treat the array as
+   * frozen until the task settles: pass a new array rather than changing
+   * this one. The length is fixed when the scheduler is created; an array
+   * that shrinks under a running task ends it as an `'error'` (a
+   * `RangeError`) instead of handing `processItem` items that no longer
+   * exist, and items added to it are not processed.
+   */
   readonly items: readonly T[];
   readonly processItem: (item: T, index: number) => R;
   /** Max ms of uninterrupted work before yielding. Default 5. */
@@ -82,6 +90,8 @@ export interface ChunkSchedulerOptions<T, R> {
    * Only ever called for `processItem` throwing. An `onItem` that throws
    * still aborts unconditionally: that's the caller's own progress handler
    * misbehaving, not a per-item failure there's anything to recover from.
+   * Likewise an `onError` that itself throws ends the task as an `'error'`
+   * carrying what `onError` threw, not the item's original error.
    */
   readonly onError?: (error: unknown, item: T, index: number) => 'skip' | 'abort';
   /** External cancellation source — aborting it is equivalent to calling cancel(). */
@@ -95,9 +105,15 @@ export interface ChunkSchedulerOptions<T, R> {
    * build — wire it to your own telemetry so you can verify, on real
    * traffic, that this task is actually staying under `timeSliceMs`,
    * instead of trusting this package's own benchmark numbers.
+   *
+   * If it throws, the error is reported as uncaught (`reportError()`, the
+   * way a throwing event listener's is) and the task carries on.
    */
   readonly onSlice?: (durationMs: number, processed: number) => void;
-  /** Called right after each yield resolves and work is about to resume. Pairs with `onSlice`. */
+  /**
+   * Called right after each yield resolves and work is about to resume.
+   * Pairs with `onSlice`, and is isolated from the task the same way.
+   */
   readonly onYield?: () => void;
 }
 
@@ -195,9 +211,9 @@ export interface ChunkScheduler<R> {
 }
 
 /**
- * `items[index]` for an index the caller has already bounds-checked.
+ * `items[index]` for an index the caller has already bounds-checked against
+ * `items.length`.
  *
- * The loop below only ever indexes below `items.length`, but
  * `noUncheckedIndexedAccess` widens every index read to `T | undefined`,
  * and `T` may itself include `undefined` — so no runtime check can narrow
  * it. This states the invariant in one place instead of asserting at each
@@ -205,6 +221,17 @@ export interface ChunkScheduler<R> {
  */
 function at<T>(items: readonly T[], index: number): T {
   return items[index] as T;
+}
+
+/**
+ * The error a task ends with when its `items` array shrinks under it. A
+ * `RangeError`, because that is what it is: the task was about to read an
+ * index the array no longer has.
+ */
+function shrankError(index: number, length: number): RangeError {
+  return new RangeError(
+    `items shrank to ${String(length)} before item ${String(index)} ran; pass a new array instead`,
+  );
 }
 
 /**
@@ -265,6 +292,13 @@ export function createChunkScheduler<T, R>(
   const results: R[] = [];
   let finalResults: readonly R[] | undefined;
   const skipped: SkippedChunkItem[] = [];
+  // The copy of `skipped` that snapshots and the settled result hand out.
+  // Rebuilt only when a skip has been added since the last copy — never
+  // just because progress moved on — so a task that skipped early doesn't
+  // re-copy the same list at every slice for the rest of its run. Snapshots
+  // stay immutable: each copy is only ever handed out, never written to.
+  let skippedCopy: readonly SkippedChunkItem[] | undefined;
+  let warnedAboutGrowth = false;
   let cancelReason: unknown;
 
   // Built on demand rather than after every item. useSyncExternalStore
@@ -309,6 +343,12 @@ export function createChunkScheduler<T, R>(
     notifyAll(listeners);
   }
 
+  /** The current copy of `skipped`. Callers only ask once something was skipped. */
+  function skippedSoFar(): readonly SkippedChunkItem[] {
+    if (skippedCopy?.length !== skipped.length) skippedCopy = skipped.slice();
+    return skippedCopy;
+  }
+
   function getSnapshot(): ChunkSnapshot<R> {
     if (snapshotStale) {
       snapshotStale = false;
@@ -324,7 +364,7 @@ export function createChunkScheduler<T, R>(
         total,
         ...(machineState.error !== undefined ? { error: machineState.error } : {}),
         ...(finalResults !== undefined ? { results: finalResults } : {}),
-        ...(skipped.length > 0 ? { skipped: skipped.slice() } : {}),
+        ...(skipped.length > 0 ? { skipped: skippedSoFar() } : {}),
         ...(cancelReason !== undefined ? { reason: cancelReason } : {}),
       } as ChunkSnapshot<R>;
     }
@@ -386,7 +426,7 @@ export function createChunkScheduler<T, R>(
       status,
       results: published,
       ...(error !== undefined ? { error } : {}),
-      ...(skipped.length > 0 ? { skipped: skipped.slice() } : {}),
+      ...(skipped.length > 0 ? { skipped: skippedSoFar() } : {}),
       ...(status === 'cancelled' && cancelReason !== undefined
         ? { reason: cancelReason }
         : {}),
@@ -476,6 +516,10 @@ export function createChunkScheduler<T, R>(
         // nothing beyond the comparison.
         const batchEnd = index + batchSize <= total ? index + batchSize : total;
         while (index < batchEnd) {
+          // Checked per item, not per batch: `processItem` itself is the
+          // likeliest thing to shrink the array. Reading past the end would
+          // hand it `undefined` typed as `T` and still report `done`.
+          if (index >= items.length) throw shrankError(index, items.length);
           const item = at(items, index);
           let result: R;
           try {
@@ -508,11 +552,19 @@ export function createChunkScheduler<T, R>(
         // development diagnostics. Both diagnostic calls compile away in a
         // production build, along with this module.
         const checkedAt = now();
-        if (isDevelopment) diagnostics.check(checkedAt, index);
+        if (isDevelopment) {
+          diagnostics.check(checkedAt, index);
+          if (!warnedAboutGrowth && items.length > total) {
+            warnedAboutGrowth = true;
+            diagnostics.warn(
+              `items grew from ${String(total)} to ${String(items.length)} while the task was running. The task processes the ${String(total)} items it started with; pass a new array to process the new ones.`,
+            );
+          }
+        }
 
         if (checkedAt - sliceStartedAt >= timeSliceMs || inputPending()) {
           if (isDevelopment) diagnostics.sliceEnded(checkedAt, index);
-          onSlice?.(checkedAt - sliceStartedAt, index);
+          callIsolated(onSlice, checkedAt - sliceStartedAt, index);
           await pacer.yield();
           // Cancelled during the yield — the moment an unmount usually
           // lands. Stop before the progress notification and onYield:
@@ -520,7 +572,7 @@ export function createChunkScheduler<T, R>(
           if (machineState.status === 'cancelled') continue;
           notify(); // surface the progress made during this slice
           sliceStartedAt = now();
-          onYield?.();
+          callIsolated(onYield);
           if (isDevelopment) diagnostics.resumed(sliceStartedAt, index);
         }
       }
