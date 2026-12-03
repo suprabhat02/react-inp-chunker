@@ -2,13 +2,14 @@
 //
 // jsdom has no renderer, no input queue and no scheduler.yield(), so the
 // unit suite can only prove the engine's bookkeeping. These run the built
-// package in real engines — Chromium for the scheduler.yield() path, WebKit
-// for the MessageChannel fallback — and measure how long a high-priority
+// package in real engines — Chromium and Firefox for the scheduler.yield()
+// path (Firefox being the one engine with scheduler.yield() but no
+// isInputPending()), WebKit for the MessageChannel fallback — and measure how long a high-priority
 // task has to wait while the engine is working. That wait is the thing the
 // library exists to bound.
 //
 //   npm run test:browser                  # whatever BROWSERS says, default chromium
-//   BROWSERS=chromium,webkit npm run test:browser
+//   BROWSERS=chromium,firefox,webkit npm run test:browser
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -212,6 +213,15 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
   };
 }
 
+/**
+ * Whether each engine ships scheduler.yield(), as of the Playwright build CI
+ * installs. Asserted rather than read from the page: a Firefox that lost it
+ * would otherwise quietly turn the scheduler.yield() run into a second
+ * MessageChannel run. When WebKit ships it, this fails on purpose — update
+ * the entry, and the docs that say Safari lacks it.
+ */
+const SHIPS_SCHEDULER_YIELD = { chromium: true, firefox: true, webkit: false };
+
 /** A long task by the browser's own definition: past this, input waits. */
 const LONG_TASK_MS = 50;
 
@@ -244,6 +254,14 @@ function check(browserName, browserVersion, measured, hideSchedulerYield) {
     `  worst input delay: ${measured.chunkedWorstDelay.toFixed(0)}ms chunked, ${measured.blockingWorstDelay.toFixed(0)}ms unchunked`,
     `  strategy: ${measured.strategy} (scheduler.yield calls: ${measured.schedulerYieldCalls}, MessageChannels: ${measured.messageChannelCount})`,
   ].join('\n');
+
+  if (!hideSchedulerYield && browserName in SHIPS_SCHEDULER_YIELD) {
+    assert.equal(
+      measured.supportsSchedulerYield,
+      SHIPS_SCHEDULER_YIELD[browserName],
+      `${browserName} ${browserVersion}: scheduler.yield() is ${measured.supportsSchedulerYield ? 'present' : 'missing'}, expected the opposite`,
+    );
+  }
 
   // The work actually happened, both times.
   assert.equal(measured.status, 'done');
