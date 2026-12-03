@@ -38,6 +38,19 @@ test suite is built around, and the ones worth reporting.
 
 - Releases are published from CI through npm Trusted Publishing (OIDC).
   No long-lived npm token exists to leak.
+- Building and publishing are separate jobs. The build job installs
+  dependencies, runs the full verify suite and packs the tarball with
+  read-only permissions, no OIDC token and no dependency cache. The publish
+  job installs nothing and runs no package scripts: it checks the tarball's
+  SHA-256 against the build job's and publishes exactly that file. It runs
+  in a protected `npm-release` environment that only release tags can
+  deploy to, after the maintainer approves it.
+- Before anything is installed, the publish workflow refuses a tag that is
+  not an annotated `vX.Y.Z` tag on `main`, matching `package.json` and
+  carrying a changelog entry (`scripts/check-release-tag.mjs`).
+- The release workflow never commits, tags or pushes. Every change to the
+  repository is a human commit; release tags are created locally with
+  `npm run release:tag`.
 - Every release carries [npm provenance](https://docs.npmjs.com/generating-provenance-statements),
   so you can verify the commit and workflow that built it:
 
@@ -53,3 +66,12 @@ test suite is built around, and the ones worth reporting.
   asset, covering the full tree that fed the build — not just the
   (zero) runtime dependencies that ship in the tarball — for scanning
   with your own vulnerability-management tooling.
+- From 0.6.1, every release also carries the published tarball and its
+  Sigstore bundle (`*.tgz.sigstore.json`) from a GitHub artifact
+  attestation, verifiable offline:
+
+  ```sh
+  gh attestation verify react-inp-chunker-X.Y.Z.tgz \
+    --bundle react-inp-chunker-X.Y.Z.tgz.sigstore.json \
+    -R suprabhat02/react-inp-chunker
+  ```

@@ -1,6 +1,6 @@
 {
   "name": "react-inp-chunker",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Headless React/TypeScript primitives that chunk heavy synchronous work and yield to the main thread, so long-running updates never cost you Interaction to Next Paint (INP).",
   "keywords": [
     "react",
@@ -95,7 +95,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "size": "size-limit",
-    "verify": "npm run lint && npm run format:check && npm run typecheck && npm run test:coverage && npm run build && npm run api:check && npm run lint:package && npm run types:resolution && npm run types:consumer && npm run size",
+    "verify": "npm run lint && npm run format:check && npm run typecheck && npm run test:coverage && npm run build && npm run build:check && npm run api:check && npm run lint:package && npm run types:resolution && npm run types:consumer && npm run size",
     "prepublishOnly": "npm run verify",
     "bench": "npm run build && node bench/overhead.mjs",
     "api:check": "node scripts/api-surface.mjs",
@@ -104,7 +104,10 @@
     "types:resolution": "node scripts/check-type-resolution.mjs",
     "types:consumer": "tsc -p consumer/tsconfig.bundler.json && tsc -p consumer/tsconfig.nodenext.json",
     "test:browser": "npm run build && node tests/browser/yielding.mjs",
-    "sbom": "cyclonedx-npm --output-file sbom.cdx.json"
+    "sbom": "cyclonedx-npm --output-file sbom.cdx.json",
+    "build:check": "node scripts/check-build-output.mjs",
+    "release:check": "node scripts/check-release-tag.mjs",
+    "release:tag": "node scripts/tag-release.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/core": "^0.18.5",
@@ -137,13 +140,13 @@
       "name": "core (import { createChunkScheduler })",
       "path": "dist/production/core/index.js",
       "import": "{ createChunkScheduler }",
-      "limit": "1.9 kB"
+      "limit": "2 kB"
     },
     {
       "name": "useChunkedTask",
       "path": "dist/production/index.js",
       "import": "{ useChunkedTask }",
-      "limit": "2.5 kB"
+      "limit": "2.6 kB"
     },
     {
       "name": "useDeferredTask",

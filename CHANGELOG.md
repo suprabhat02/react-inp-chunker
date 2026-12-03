@@ -4,6 +4,80 @@ All notable changes to this package are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); this package
 follows [Semantic Versioning](https://semver.org/).
 
+## 0.6.1 — 2026-12-04
+
+Hardening: nothing new to learn, several ways to get a wrong answer or a
+dead task closed, and a release pipeline that keeps the publishing
+credential away from everything that installs or runs third-party code.
+
+### Fixed
+
+- **An `items` array that shrinks under a running task** no longer hands
+  `processItem` `undefined` (typed as an item) and reports `done`. The task
+  now ends as an `error` with a `RangeError` saying what happened. Items
+  added to the array while a task runs are still not processed, as before,
+  and now draw a development warning saying so.
+- **A throwing `onSlice` or `onYield`** no longer ends the task as an
+  error. Telemetry callbacks are isolated the way subscribers have been
+  since 0.5.0: the error is reported as uncaught (`reportError()`) and the
+  work carries on. Applies to both hooks and both core engines.
+- **The `skipped` list is copied only when it grows.** Every progress
+  snapshot used to copy the whole list, so a task that skipped items early
+  re-copied the same list at every slice for the rest of its run. Snapshots
+  now share one copy until a new skip is added; each copy is still never
+  written to after it is handed out.
+- **Server Components.** The React entry now carries a `'use client'`
+  directive, so a server module graph that reaches the package (a barrel
+  file shared with Client Components, say) gets a client reference instead
+  of failing the build. `react-inp-chunker/core` is unchanged and stays
+  importable from server code. A build check fails if the directive goes
+  missing or leaks into `/core` or the declaration files.
+
+### Documented
+
+- An `onError` that itself throws ends the task as an `error` carrying what
+  `onError` threw, not the item's original error.
+- `scheduler.yield()` is in Chromium 129+ and Firefox 142+, not in Safari;
+  the source comment called it Baseline, which it is not.
+
+### Changed
+
+- Size: `createChunkScheduler` 1.81 kB → 1.91 kB, `useChunkedTask` 2.41 kB →
+  2.5 kB, `useDeferredTask` 2.19 kB → 2.22 kB, for the bounds check, the
+  telemetry isolation and the shared skip list. The size budgets for the
+  first two rise by 0.1 kB to match.
+
+### Tests
+
+- Firefox joins Chromium and WebKit in the real-browser job: the one engine
+  with `scheduler.yield()` and no `isInputPending()`. The job also asserts
+  which engines ship `scheduler.yield()`, so a browser losing (or Safari
+  gaining) it can't silently change what is being tested.
+- Type-level tests compile against the published declarations under
+  TypeScript 5.0, 6 and 7: narrowing on `status`, inference from
+  `processItem` into every callback, and what must not compile.
+- Changing `processItem`, `onItem` or `onSlice` while a task runs, including
+  from a component wrapped in `memo`, runs the latest callback for the rest
+  of the task without restarting it — on React 19's native
+  `useEffectEvent` and on React 18's fallback.
+
+### Security
+
+- **Publishing is split into three jobs.** `build` checks the tag, installs,
+  verifies and packs with read-only permissions, no OIDC token and no
+  dependency cache. `publish` installs nothing and runs no package scripts:
+  it checks the tarball's SHA-256 and publishes that file, from the
+  `npm-release` environment. `assets` attaches the tarball, a signed GitHub
+  attestation (Sigstore bundle) and the SBOM to the release. The npm CLI
+  used to publish is pinned to an exact version instead of `latest`.
+- **Release tags are checked before anything runs**
+  (`scripts/check-release-tag.mjs`): an annotated `vX.Y.Z` tag, on `main`,
+  matching `package.json`, with a changelog entry. `npm run release:tag`
+  runs the same checks locally and creates the tag; the workflow itself
+  never commits, tags or pushes.
+- The docs deployment grants Pages and OIDC permissions to the deploy job
+  only, and no longer leaves a git credential in the build job's checkout.
+
 ## 0.6.0 — 2026-11-10
 
 See every chunked task in the Chrome DevTools Performance panel. Development
