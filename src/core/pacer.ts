@@ -11,11 +11,32 @@
  * animation — that drops to around 10 frames a second for as long as the
  * work runs.
  *
- * So a pacer uses that fast yield only while the page has painted recently,
- * within `paintIntervalMs`. Otherwise it yields through an ordinary task (a
- * `MessageChannel` message, or `setTimeout` where that is what was asked
- * for), which queues behind a frame that is due rather than in front of it:
- * the frame renders, then the work resumes.
+ * Firefox goes further: its continuations also run ahead of ordinary tasks
+ * — timers, network callbacks, messages — even while frames keep painting,
+ * so those waited about 100 ms behind a running task, measured in real
+ * Firefox 155 (39 ms in Chromium).
+ *
+ * So a pacer uses that fast yield only while the page has painted recently
+ * *and* the loop has made way for ordinary tasks recently, both within
+ * `paintIntervalMs`. Otherwise it yields through an ordinary task, which
+ * queues behind a frame that is due and behind tasks already waiting,
+ * rather than in front of them: they run, then the work resumes.
+ *
+ * Which ordinary task depends on whether the page is rendering. While it
+ * is (a frame within the last 100 ms), a `setTimeout`: Firefox runs
+ * `MessageChannel` messages ahead of input, so yielding through them held
+ * real clicks for up to ~100 ms, against ~17 ms through timers. When it
+ * isn't — a hidden tab, a throttled iframe — nobody is clicking, and
+ * timers there are throttled to as little as once a second, so a
+ * `MessageChannel` message, which isn't. A forced `yieldStrategy` of
+ * `'set-timeout'` or `'message-channel'` is used as given.
+ *
+ * A fast yield is also never trusted to come back. Firefox 155 was measured
+ * leaving one `scheduler.yield()` unresolved for over seven seconds, with
+ * rendering stopped, while the page kept a delayed user-blocking
+ * `scheduler.postTask()` chain going and the thread sat mostly idle. So each
+ * fast yield races a timer of `paintIntervalMs`; if the timer wins, the work
+ * resumes anyway and the rest of the task yields through ordinary tasks.
  *
  * It never waits for a frame. Nothing can leave it waiting for one that
  * won't come — a hidden tab, a throttled iframe, a test with faked timers:
@@ -32,6 +53,12 @@ import { type YieldStrategy, now, yieldToMain } from './scheduler.js';
 
 /** Default `paintIntervalMs`: about 30 frames a second. */
 export const DEFAULT_PAINT_INTERVAL_MS = 33;
+
+/**
+ * A page that has rendered a frame within this long is treated as visible
+ * and being interacted with; one that hasn't, as hidden or throttled.
+ */
+const RENDERING_RECENTLY_MS = 100;
 
 export interface Pacer {
   /** Yields to the main thread — behind rendering when a frame is overdue. */
@@ -105,20 +132,49 @@ export function createPacer(
   const frames = paintIntervalMs === Infinity ? undefined : resolveFrameApi();
   if (frames === undefined) return { yield: fastYield, dispose: noop };
 
-  // Whatever was asked for, minus scheduler.yield(): a task that waits its
-  // turn, so a frame that is due renders first.
-  const ordinaryOptions = {
-    strategy: strategy === 'set-timeout' ? 'set-timeout' : 'message-channel',
-  } as const;
+  // A task that waits its turn, so a frame that is due renders first:
+  // whatever was asked for, minus scheduler.yield(), or else chosen by
+  // whether the page is rendering (see the header).
+  const forcedOrdinary =
+    strategy === 'set-timeout' || strategy === 'message-channel'
+      ? { strategy }
+      : undefined;
+  const timerYield = { strategy: 'set-timeout' } as const;
+  const messageYield = { strategy: 'message-channel' } as const;
 
   // No frame seen yet, so the first yield is an ordinary one. For a task
   // started from a click this changes little — Chromium renders first after
   // input anyway — but a task started any other way no longer jumps ahead
   // of the frame that would show it starting.
   let lastFrameAt = -Infinity;
+  let lastOrdinaryYieldAt = -Infinity;
   let framesSeen = 0;
   let sentinel: number | undefined;
   let disposed = false;
+  let fastYieldStalled = false;
+
+  /**
+   * The fast yield, raced against a timer: whichever comes back first
+   * resumes the work. A lost race means this page can strand a
+   * `scheduler.yield()` continuation, so the task stops using it.
+   */
+  function guardedFastYield(): Promise<void> {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(watchdog);
+        resolve();
+      };
+      // Only ever fires before `finish`, which clears it: it lost no race.
+      const watchdog = setTimeout(() => {
+        fastYieldStalled = true;
+        finish();
+      }, paintIntervalMs);
+      void fastYield().then(finish);
+    });
+  }
 
   /**
    * Keeps one animation-frame callback pending, so every frame the browser
@@ -142,9 +198,19 @@ export function createPacer(
   return {
     yield() {
       watchForFrames(frames);
-      return now() - lastFrameAt < paintIntervalMs
-        ? fastYield()
-        : yieldToMain(ordinaryOptions);
+      const at = now();
+      if (
+        !fastYieldStalled &&
+        at - lastFrameAt < paintIntervalMs &&
+        at - lastOrdinaryYieldAt < paintIntervalMs
+      ) {
+        return guardedFastYield();
+      }
+      lastOrdinaryYieldAt = at;
+      return yieldToMain(
+        forcedOrdinary ??
+          (at - lastFrameAt < RENDERING_RECENTLY_MS ? timerYield : messageYield),
+      );
     },
     dispose() {
       disposed = true;

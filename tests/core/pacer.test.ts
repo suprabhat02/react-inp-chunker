@@ -133,21 +133,47 @@ describe('createPacer() — on the main thread', () => {
   it('takes the fast yield while the last frame is recent, and yields behind rendering once one is overdue', async () => {
     const frames = fakeFrames();
     const pacer = createPacer(33, undefined);
-    expect(await yieldVia(pacer)).toBe('ordinary'); // arms the sentinel
     clock = 10;
-    frames.render(); // a frame at t = 10
+    expect(await yieldVia(pacer)).toBe('ordinary'); // arms the sentinel
+    clock = 12;
+    frames.render(); // a frame at t = 12
 
     clock = 20;
     expect(await yieldVia(pacer)).toBe('fast');
     clock = 42;
     expect(await yieldVia(pacer)).toBe('fast');
-    clock = 43; // 33 ms since that frame
+    clock = 45; // 33 ms since that frame
     expect(await yieldVia(pacer)).toBe('ordinary');
 
     clock = 50;
     frames.render(); // the browser rendered; the sentinel saw it
     clock = 60;
     expect(await yieldVia(pacer)).toBe('fast');
+    pacer.dispose();
+  });
+
+  it('makes way for ordinary tasks at least every paintIntervalMs, even while frames keep coming', async () => {
+    // Firefox runs scheduler.yield() continuations ahead of timers and
+    // messages even while it paints, so fresh frames alone are not enough.
+    const frames = fakeFrames();
+    const pacer = createPacer(33, undefined);
+    expect(await yieldVia(pacer)).toBe('ordinary'); // at t = 0
+    const paths: string[] = [];
+    for (clock = 5; clock <= 100; clock += 5) {
+      frames.render(); // a frame before every yield
+      paths.push(await yieldVia(pacer));
+    }
+    // t = 5…30 fast; t = 35 ordinary (35 ms since the last); and so on.
+    expect(paths.slice(0, 7)).toEqual([
+      'fast',
+      'fast',
+      'fast',
+      'fast',
+      'fast',
+      'fast',
+      'ordinary',
+    ]);
+    expect(paths.filter((path) => path === 'ordinary')).toHaveLength(2); // t = 35 and 70
     pacer.dispose();
   });
 
@@ -216,11 +242,13 @@ describe('createPacer() — on the main thread', () => {
     vi.stubGlobal('cancelAnimationFrame', cancel);
     const pacer = createPacer(33, undefined);
 
-    // The sentinel fires at once, so this very yield sees a fresh frame.
-    expect(await yieldVia(pacer)).toBe('fast');
-    // It isn't kept as pending, so the next yield arms a fresh one.
+    // The sentinel fires at once, but nothing has made way for ordinary
+    // tasks yet, so the first yield is an ordinary one regardless.
+    expect(await yieldVia(pacer)).toBe('ordinary');
+    // It isn't kept as pending, so the next yield arms a fresh one — and
+    // sees that fresh frame.
     clock = 10;
-    await pacer.yield();
+    expect(await yieldVia(pacer)).toBe('fast');
     expect(request).toHaveBeenCalledTimes(2);
     pacer.dispose();
     expect(cancel).not.toHaveBeenCalled();
@@ -248,5 +276,114 @@ describe('createPacer() — on the main thread', () => {
     frames.render();
     pacer.dispose();
     expect(frames.cancel).not.toHaveBeenCalled();
+  });
+});
+
+describe('createPacer() — which ordinary task', () => {
+  /** Counts the MessageChannels and timers a yield creates. */
+  function countTasks() {
+    const counts = { channels: 0, timers: 0 };
+    const RealMessageChannel = MessageChannel;
+    vi.stubGlobal(
+      'MessageChannel',
+      class extends RealMessageChannel {
+        constructor() {
+          super();
+          counts.channels += 1;
+        }
+      },
+    );
+    const realSetTimeout = globalThis.setTimeout;
+    vi.stubGlobal('setTimeout', (handler: () => void, ms?: number) => {
+      // Only zero-delay timers are yields; the stall watchdog uses a delay.
+      if (!ms) counts.timers += 1;
+      return realSetTimeout(handler, ms);
+    });
+    return counts;
+  }
+
+  it('yields through a timer while the page is rendering — Firefox runs messages ahead of input', async () => {
+    const frames = fakeFrames();
+    const pacer = createPacer(0, undefined); // every yield ordinary
+    await pacer.yield(); // arms the sentinel
+    clock = 10;
+    frames.render();
+    const counts = countTasks();
+    clock = 50; // 40 ms since a frame: rendering
+    await pacer.yield();
+    expect(counts).toEqual({ channels: 0, timers: 1 });
+    pacer.dispose();
+  });
+
+  it('yields through a message when no frame has come for a while — a hidden tab throttles timers', async () => {
+    const frames = fakeFrames();
+    const pacer = createPacer(0, undefined);
+    await pacer.yield();
+    clock = 10;
+    frames.render();
+    const counts = countTasks();
+    clock = 110; // 100 ms without a frame
+    await pacer.yield();
+    expect(counts).toEqual({ channels: 1, timers: 0 });
+    pacer.dispose();
+  });
+
+  it('uses a forced strategy as given, rendering or not', async () => {
+    const frames = fakeFrames();
+    const pacer = createPacer(0, 'message-channel');
+    await pacer.yield();
+    frames.render();
+    const counts = countTasks();
+    await pacer.yield();
+    expect(counts).toEqual({ channels: 1, timers: 0 });
+    pacer.dispose();
+  });
+});
+
+describe('createPacer() — a fast yield that never comes back', () => {
+  it('resumes after paintIntervalMs anyway, then stops using scheduler.yield()', async () => {
+    // Measured in Firefox 155: one scheduler.yield() left unresolved for
+    // over seven seconds, with rendering stopped.
+    const frames = fakeFrames();
+    const pacer = createPacer(20, undefined);
+    await pacer.yield(); // ordinary; arms the sentinel
+    clock = 5;
+    frames.render();
+    let release: () => void = () => undefined;
+    schedulerYield.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    clock = 10;
+    const startedAt = Date.now();
+    await pacer.yield(); // fast, stranded: the watchdog resumes it
+    expect(schedulerYield).toHaveBeenCalledTimes(1);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(15);
+    // The stranded continuation coming back late changes nothing.
+    release();
+    await Promise.resolve();
+
+    frames.render();
+    clock = 12; // a fresh frame and a recent ordinary yield: fast, normally
+    expect(await yieldVia(pacer)).toBe('ordinary');
+    pacer.dispose();
+  });
+
+  it('cancels its timer when the fast yield comes back first', async () => {
+    const frames = fakeFrames();
+    const pacer = createPacer(33, undefined);
+    await pacer.yield();
+    clock = 5;
+    frames.render();
+    const cleared = vi.spyOn(globalThis, 'clearTimeout');
+    clock = 10;
+    expect(await yieldVia(pacer)).toBe('fast');
+    expect(cleared).toHaveBeenCalledTimes(1);
+    clock = 12;
+    expect(await yieldVia(pacer)).toBe('fast'); // still trusted
+    pacer.dispose();
   });
 });

@@ -24,12 +24,13 @@ export interface UseChunkedTaskOptions<T, R> {
    */
   readonly label?: string;
   /**
-   * How long, in ms, the task may keep resuming ahead of rendering. Default
-   * 33, about 30 frames a second: once that long has passed since the last
-   * frame, the task yields behind rendering until the next one paints.
-   * `Infinity` turns it off for the most throughput — in Chromium the page
-   * then paints only about every 100 ms while the task runs, though input
-   * is still answered promptly. `0` always yields behind rendering.
+   * How long, in ms, the task may keep resuming ahead of rendering and of
+   * the rest of the page. Default 33, about 30 frames a second: once that
+   * long has passed since the last frame, or since the task last made way
+   * for other tasks, it yields behind them. `Infinity` turns it off for the
+   * most throughput — in Chromium the page then paints only about every
+   * 100 ms while the task runs, and in Firefox other tasks wait until it is
+   * done. `0` always yields behind rendering. See `createChunkScheduler`.
    * Changing it sets up a new run, like `timeSliceMs`.
    */
   readonly paintIntervalMs?: number;

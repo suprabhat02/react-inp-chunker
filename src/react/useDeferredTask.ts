@@ -21,7 +21,8 @@ export interface UseDeferredTaskOptions {
    */
   readonly label?: string;
   /**
-   * How long, in ms, the task may keep resuming ahead of rendering. Default
+   * How long, in ms, the task may keep resuming ahead of rendering and of
+   * the rest of the page. Default
    * 33; `Infinity` turns it off, `0` always yields behind rendering. See the
    * identical option on `useChunkedTask`. Changing it sets up a new run.
    */

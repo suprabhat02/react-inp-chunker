@@ -39,20 +39,24 @@ export interface ChunkSchedulerOptions<T, R> {
    */
   readonly label?: string;
   /**
-   * How long, in ms, the task may keep resuming ahead of rendering. Default
-   * 33, about 30 frames a second.
+   * How long, in ms, the task may keep resuming ahead of rendering and of
+   * the rest of the page. Default 33, about 30 frames a second.
    *
    * Between slices the task yields with `scheduler.yield()` where it can,
    * which resumes the work ahead of other queued tasks — and, in Chromium,
    * ahead of rendering, so on its own the page would paint only about every
-   * 100 ms while the task runs. Once this much time has passed since the
-   * last frame, the task yields through an ordinary task instead, which
-   * queues behind the due frame, so the frame renders first. It never waits
-   * for a frame, so a hidden tab or a throttled iframe can't stall it.
+   * 100 ms while the task runs; in Firefox, ahead of timers and messages
+   * even while it paints. So once this much time has passed since the last
+   * frame, or since the task last made way for ordinary tasks, it yields
+   * through an ordinary task instead, which queues behind the due frame and
+   * the waiting tasks. It never waits for a frame, so a hidden tab or a
+   * throttled iframe can't stall it, and a `scheduler.yield()` that doesn't
+   * come back within this long is abandoned for the rest of the task.
    *
    * `Infinity` turns it off: the most throughput, at the price of those
-   * ~100 ms paint gaps in Chromium. `0` makes every yield an ordinary task.
-   * Input is answered promptly either way. Has no effect off the main thread.
+   * ~100 ms paint gaps in Chromium, and of other tasks waiting until the
+   * work is done in Firefox. `0` makes every yield an ordinary task. Has no
+   * effect off the main thread.
    */
   readonly paintIntervalMs?: number;
   /**
