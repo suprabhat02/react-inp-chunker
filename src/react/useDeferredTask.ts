@@ -21,7 +21,8 @@ export interface UseDeferredTaskOptions {
    */
   readonly label?: string;
   /**
-   * How long, in ms, the task may keep resuming ahead of rendering. Default
+   * How long, in ms, the task may keep resuming ahead of rendering and of
+   * the rest of the page. Default
    * 33; `Infinity` turns it off, `0` always yields behind rendering. See the
    * identical option on `useChunkedTask`. Changing it sets up a new run.
    */
@@ -121,9 +122,9 @@ export function useDeferredTask<T>(
     label,
   } = options ?? {};
 
-  // Stable identity, always runs the latest `task` passed this render —
-  // see useChunkedTask.ts for why this is useEffectEvent rather than a ref
-  // mutated during render.
+  // Always runs the `task` passed in the latest committed render — see
+  // useChunkedTask.ts for why this is useEffectEvent rather than a ref
+  // mutated during render, and why a changing identity is fine.
   const stableTask = useEffectEvent(() => task());
   const stableOnSlice = useEffectEvent((durationMs: number, segmentsDone: number) => {
     onSlice?.(durationMs, segmentsDone);
@@ -162,8 +163,8 @@ export function useDeferredTask<T>(
     },
     // `deps` plays the role `items` plays for useChunkedTask: it's the
     // caller's declaration of "this is new work". `stableTask` is an Effect
-    // Event — stable by construction, intentionally excluded from the
-    // reactive dependency set rather than omitted by oversight. `deps` is a
+    // Event — intentionally excluded from the reactive dependency set
+    // rather than omitted by oversight. `deps` is a
     // caller-supplied array, the same pattern (and the same reason it can't
     // be statically verified) as useMemo/useEffect's own deps parameter.
     [

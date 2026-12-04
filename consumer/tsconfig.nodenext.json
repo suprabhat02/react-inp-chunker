@@ -14,5 +14,5 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["index.ts", "require.cts"]
+  "include": ["index.ts", "types.ts", "require.cts"]
 }

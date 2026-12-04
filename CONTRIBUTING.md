@@ -152,3 +152,20 @@ Two invariants matter more than any number:
   measured at 130ms of overshoot when per-item cost jumped, and 2.4s in a
   worse case.
 - Nothing in the loop allocates per item.
+
+## Releasing
+
+Releases are cut by a maintainer, by hand, and the workflow that publishes
+them never writes to the repository.
+
+1. Land the release on `main` through a pull request: the version in
+   `package.json` and `package-lock.json`, and a `## X.Y.Z — YYYY-MM-DD`
+   entry in `CHANGELOG.md`.
+2. On an up-to-date `main`, run `npm run release:tag`. It refuses unless
+   the tree is clean, level with `origin/main`, and the version, changelog
+   and tag agree (the same checks as `npm run release:check vX.Y.Z`), then
+   creates an annotated tag — signed, if git has a signing key.
+3. `git push origin vX.Y.Z`, then publish a GitHub Release for the tag.
+4. Approve the `npm-release` environment when the publish workflow asks.
+   It publishes the tarball its read-only build job verified, then attaches
+   the tarball, its signature bundle and the SBOM to the release.

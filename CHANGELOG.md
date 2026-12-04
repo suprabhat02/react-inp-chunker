@@ -4,6 +4,114 @@ All notable changes to this package are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/); this package
 follows [Semantic Versioning](https://semver.org/).
 
+## 0.6.1 — 2026-12-04
+
+Hardening: nothing new to learn, several ways to get a wrong answer or a
+dead task closed, and a release pipeline that keeps the publishing
+credential away from everything that installs or runs third-party code.
+
+### Fixed
+
+- **Firefox: input and the rest of the page now get their turn.** Adding
+  Firefox to the real-browser tests found three things wrong there, all
+  present since `scheduler.yield()` support was added:
+  - Firefox runs `scheduler.yield()` continuations ahead of timers and
+    messages even while it paints, so those waited 99–169 ms behind a
+    running task. The task now also yields through an ordinary task at
+    least every `paintIntervalMs`, frames or not: 33 ms by default.
+  - Firefox runs `MessageChannel` messages ahead of input, so the ordinary
+    yields themselves held real clicks for up to ~100 ms. While the page is
+    rendering they now go through `setTimeout` (clicks: ~17 ms); a page
+    that hasn't rendered for 100 ms — a hidden tab, a throttled iframe —
+    keeps `MessageChannel`, which isn't throttled the way timers are there.
+  - Firefox can leave a `scheduler.yield()` unresolved for seconds (7.4 s
+    measured, with rendering stopped) while the page keeps a delayed
+    user-blocking `scheduler.postTask()` chain going. Each fast yield now
+    races a `paintIntervalMs` timer; if the timer wins, the work resumes
+    and the rest of that task stops using `scheduler.yield()`.
+
+  Chromium measures the same as before on every count. In Firefox, while
+  such a stranded continuation is outstanding, the page's own
+  `scheduler.postTask()` tasks can wait until the task finishes: a Firefox
+  scheduler issue that only pages using `postTask` with a delay can hit.
+
+- **An `items` array that shrinks under a running task** no longer hands
+  `processItem` `undefined` (typed as an item) and reports `done`. The task
+  now ends as an `error` with a `RangeError` saying what happened. Items
+  added to the array while a task runs are still not processed, as before,
+  and now draw a development warning saying so.
+- **A throwing `onSlice` or `onYield`** no longer ends the task as an
+  error. Telemetry callbacks are isolated the way subscribers have been
+  since 0.5.0: the error is reported as uncaught (`reportError()`) and the
+  work carries on. Applies to both hooks and both core engines.
+- **The `skipped` list is copied only when it grows.** Every progress
+  snapshot used to copy the whole list, so a task that skipped items early
+  re-copied the same list at every slice for the rest of its run. Snapshots
+  now share one copy until a new skip is added; each copy is still never
+  written to after it is handed out.
+- **Server Components.** The React entry now carries a `'use client'`
+  directive, so a server module graph that reaches the package (a barrel
+  file shared with Client Components, say) gets a client reference instead
+  of failing the build. `react-inp-chunker/core` is unchanged and stays
+  importable from server code. A build check fails if the directive goes
+  missing or leaks into `/core` or the declaration files.
+
+### Documented
+
+- An `onError` that itself throws ends the task as an `error` carrying what
+  `onError` threw, not the item's original error.
+- `scheduler.yield()` is in Chromium 129+ and Firefox 142+, not in Safari;
+  the source comment called it Baseline, which it is not.
+
+### Changed
+
+- Size: `createChunkScheduler` 1.81 kB → 2 kB, `useChunkedTask` 2.41 kB →
+  2.6 kB, `useDeferredTask` 2.19 kB → 2.32 kB, for the Firefox pacing, the
+  bounds check, the telemetry isolation and the shared skip list. The size
+  budgets rise to 2.1 kB, 2.7 kB and 2.4 kB.
+
+### Tests
+
+- Firefox joins Chromium and WebKit in the real-browser job: the one engine
+  with `scheduler.yield()` and no `isInputPending()`. The job also asserts
+  which engines ship `scheduler.yield()`, so a browser losing (or Safari
+  gaining) it can't silently change what is being tested.
+- The real-browser job measures input delay with real clicks from the
+  browser driver, timed from sending to the handler (net of the driver's
+  own delivery time on an idle page), instead of a user-blocking
+  `scheduler.postTask()` probe — which Firefox schedules in ways no input
+  event is. A plain timer probe now checks that the rest of the page is
+  never held longer than the pacing budget allows.
+- Type-level tests compile against the published declarations under
+  TypeScript 5.0, 6 and 7: narrowing on `status`, inference from
+  `processItem` into every callback, and what must not compile.
+- Changing `processItem`, `onItem` or `onSlice` while a task runs, including
+  from a component wrapped in `memo`, runs the latest callback for the rest
+  of the task without restarting it — on React 19's native
+  `useEffectEvent` and on React 18's fallback.
+
+### Security
+
+- **Publishing is split into three jobs.** `build` checks the tag, installs,
+  verifies and packs with read-only permissions, no OIDC token and no
+  dependency cache. `publish` installs nothing and runs no package scripts:
+  it checks the tarball's SHA-256 and publishes that file, from the
+  `npm-release` environment. `assets` attaches the tarball, a signed GitHub
+  attestation (Sigstore bundle) and the SBOM to the release. The npm CLI
+  used to publish is pinned to an exact version instead of `latest`.
+- **Release tags are checked before anything runs**
+  (`scripts/check-release-tag.mjs`): an annotated `vX.Y.Z` tag, on `main`,
+  matching `package.json`, with a changelog entry. `npm run release:tag`
+  runs the same checks locally and creates the tag; the workflow itself
+  never commits, tags or pushes.
+- The docs deployment grants Pages and OIDC permissions to the deploy job
+  only, and no longer leaves a git credential in the build job's checkout.
+- Development dependencies: `cross-spawn`, `glob`, `minimatch` and `tar`
+  updated past newly published advisories (none ship in the package). The
+  SBOM generator moves to `@cyclonedx/cyclonedx-npm` 7, which writes
+  CycloneDX 1.7, and the optional XML validator it pulled in (with a native
+  build step and an old `tar`) is no longer installed: the SBOM is JSON.
+
 ## 0.6.0 — 2026-11-10
 
 See every chunked task in the Chrome DevTools Performance panel. Development

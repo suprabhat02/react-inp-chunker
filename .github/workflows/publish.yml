@@ -1,52 +1,155 @@
 name: Publish to npm
 
-# Fires when you publish a GitHub Release (tag it vX.Y.Z first, e.g. v0.1.0).
-# Re-runs the full verify suite before publishing, so a broken build can
-# never reach npm even if someone cuts a release by mistake.
+# Fires when you publish a GitHub Release for a tag vX.Y.Z. Three jobs, so
+# that the code that *builds* the package never shares a job with the
+# credential that *publishes* it:
 #
-# Auth is OIDC Trusted Publishing — no NPM_TOKEN secret, nothing to rotate
-# or leak, and unaffected by npm's Jan 2027 restriction on 2FA-bypassing
-# tokens. This only works once the package exists on the registry AND a
-# maintainer has linked it to this exact repo + workflow file at
-# https://www.npmjs.com/package/react-inp-chunker/access ("Trusted
-# Publisher" section). Until that link is configured, this job will fail
-# to authenticate — that's expected, not a workflow bug.
+#   build    — checks the tag, installs, runs the full verify suite and packs
+#              the tarball. Read-only: no OIDC token, no write access, no
+#              dependency cache (a poisoned cache is how a build gets
+#              tampered with), no saved git credential.
+#   publish  — publishes that exact tarball, checked by its SHA-256. It
+#              never installs dependencies or runs package scripts, so no
+#              dev dependency can run code next to the OIDC token. Gated by
+#              the `npm-release` environment.
+#   assets   — signs the tarball with a GitHub artifact attestation
+#              (Sigstore) and attaches tarball, signature bundle and SBOM to
+#              the GitHub Release.
+#
+# This workflow never commits, tags or pushes: every change to the repository
+# is made, under your own name, before the release exists.
+#
+# Auth is npm Trusted Publishing (OIDC): no NPM_TOKEN secret exists to leak.
+# npm links the package to this repository, this file (publish.yml) and —
+# once set there — the `npm-release` environment, at
+# https://www.npmjs.com/package/react-inp-chunker/access.
 on:
   release:
     types: [published]
 
-permissions:
-  contents: write # read for checkout, write to attach the SBOM to the release
-  id-token: write # required for OIDC trusted publishing + provenance
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Verify and publish
+  build:
+    name: Check the tag, verify and pack
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0 # the tag check below needs main's history
+          persist-credentials: false
+      - name: Check the tag is a release of main
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        # Re-fetch the tag itself: checking out a tag can leave a lightweight
+        # ref where the annotated tag object should be, and the check below
+        # tells the two apart. The repository is public, so no credential.
+        run: |
+          git fetch --no-tags --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          node scripts/check-release-tag.mjs "$TAG"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-          registry-url: https://registry.npmjs.org
-          cache: npm
+          # No `cache:` on purpose — see the header.
       - run: npm ci
-      # Trusted Publishing needs a recent npm CLI (>=11.5.1); pin newer
-      # rather than trust whatever setup-node's Node version happens to bundle.
-      - run: npm install -g npm@latest
       - name: Full verify (lint, types, 100% coverage, build, size)
         run: npm run verify
-      - name: Publish (OIDC — no token)
-        run: npm publish --provenance --access public
+      - name: Pack
+        id: pack
+        run: |
+          npm pack --json > "$RUNNER_TEMP/pack.json"
+          tarball="$(node -p "require(process.argv[1])[0].filename" "$RUNNER_TEMP/pack.json")"
+          sha256="$(sha256sum "$tarball" | cut -d' ' -f1)"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "Packed $tarball, sha256 $sha256" >> "$GITHUB_STEP_SUMMARY"
       - name: Generate CycloneDX SBOM
         # Describes the exact tree that fed this build — dev toolchain
         # included, not just the (zero) runtime dependencies that ship in
-        # the tarball. That's deliberate: a known-vulnerable dev dependency
-        # (see the minimatch fix in the 0.3.0 changelog entry) is a
-        # supply-chain risk to the build, not the published package, and an
-        # SBOM that only covered runtime deps would miss it entirely.
-        run: npx cyclonedx-npm --output-file sbom.cdx.json
-      - name: Attach SBOM to the GitHub Release
-        run: gh release upload "${{ github.event.release.tag_name }}" sbom.cdx.json --clobber
+        # the tarball: a known-vulnerable dev dependency is a supply-chain
+        # risk to the build, and an SBOM of runtime deps alone would miss it.
+        run: npx --no-install cyclonedx-npm --output-file sbom.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ steps.pack.outputs.tarball }}
+            sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-release
+    permissions:
+      id-token: write # OIDC for npm Trusted Publishing and provenance
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Nothing is checked out in this job, so no .nvmrc to read.
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      # Trusted Publishing needs npm 11.5.1 or newer, and Node 22 bundles
+      # npm 10. An exact version, never `latest`: this is the one job that
+      # holds the publishing credential.
+      - run: npm install --global npm@11.21.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Check the tarball is the one the build job packed
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: echo "$SHA256  $TARBALL" | sha256sum --check --strict
+      - name: Publish (OIDC — no token)
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        # --ignore-scripts: publishing runs nothing from the package.
+        run: npm publish "./$TARBALL" --provenance --access public --ignore-scripts
+
+  assets:
+    name: Sign and attach release assets
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # attach assets to the release
+      id-token: write # sign the attestation with Sigstore
+      attestations: write # record it on the repository
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Check the tarball is the one the build job packed
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: echo "$SHA256  $TARBALL" | sha256sum --check --strict
+      - id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ needs.build.outputs.tarball }}
+      - name: Attach tarball, signature bundle and SBOM to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" "$TARBALL.sigstore.json"
+          gh release upload "$TAG" "$TARBALL" "$TARBALL.sigstore.json" sbom.cdx.json \
+            --repo "$GITHUB_REPOSITORY" --clobber

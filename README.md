@@ -44,13 +44,16 @@ Two things on top of that, both measured in the
   browser paints, so a first slice run straight away would sit between the
   click and its frame. A task started any other way gets its first frame at
   most one slice late.
-- **The page keeps painting.** `scheduler.yield()` resumes the work ahead of
-  other tasks — in Chromium, ahead of rendering too, so on its own the page
-  would paint only about every 100 ms while the work runs. Once
-  `paintIntervalMs` (33 ms by default) has passed without a frame, the task
-  yields through an ordinary task instead, which waits behind the due frame.
-  It never waits on a frame itself, so a hidden tab, a throttled iframe or a
-  test with faked timers can't stall it.
+- **The page keeps painting, and keeps working.** `scheduler.yield()` resumes
+  the work ahead of other tasks — in Chromium, ahead of rendering too, so on
+  its own the page would paint only about every 100 ms while the work runs; in
+  Firefox, ahead of timers and messages even while it paints. Once
+  `paintIntervalMs` (33 ms by default) has passed without a frame, or without
+  the task making way for other tasks, it yields through an ordinary task
+  instead, which waits behind the due frame and whatever is queued. It never
+  waits on a frame itself, so a hidden tab, a throttled iframe or a test with
+  faked timers can't stall it, and a `scheduler.yield()` that never comes back
+  — which Firefox can do — is abandoned after the same interval.
 
 No dependencies beyond React. The scheduling engine (`react-inp-chunker/core`)
 doesn't import React at all, so it also works in plain TypeScript, a Web Worker or
@@ -107,18 +110,18 @@ item. Your component re-renders with progress once per slice, not once per item.
 
 Three options exist for work at the extremes, and most code needs none of them:
 
-| Option                    | Default | Use it when                                                                                                                                                                                                                                                                                                                               |
-| ------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `batchSize: number`       | `1`     | An item takes nanoseconds, so reading the clock costs more than the work. A slice may then overrun its budget by up to `batchSize` items — that is the whole trade.                                                                                                                                                                       |
-| `collectResults: boolean` | `true`  | You already take results through `onItem` and don't want a million-entry array retained. `results` settles as an empty array.                                                                                                                                                                                                             |
-| `paintIntervalMs: number` | `33`    | Something on screen animates while the work runs and needs more than ~30 frames a second (lower it; `0` always yields behind rendering), or nothing on screen changes and you want the last few percent of throughput (`Infinity`: Chromium then paints about every 100 ms while the task runs, though input is still answered promptly). |
+| Option                    | Default | Use it when                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `batchSize: number`       | `1`     | An item takes nanoseconds, so reading the clock costs more than the work. A slice may then overrun its budget by up to `batchSize` items — that is the whole trade.                                                                                                                                                                                            |
+| `collectResults: boolean` | `true`  | You already take results through `onItem` and don't want a million-entry array retained. `results` settles as an empty array.                                                                                                                                                                                                                                  |
+| `paintIntervalMs: number` | `33`    | Something on screen animates while the work runs and needs more than ~30 frames a second (lower it; `0` always yields behind rendering), or nothing on screen changes and you want the last few percent of throughput (`Infinity`: Chromium then paints about every 100 ms while the task runs, and in Firefox timers and other tasks wait until it finishes). |
 
 Three more exist for running this against data you don't fully trust, or in production:
 
 | Option    | Use it when                                                                                                                                                                                                                                                                                                            |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `onError` | `processItem` can throw on a bad row. Return `'skip'` to drop that item and keep going (it shows up in `skipped`), or `'abort'` to end the task as an error — the default when you omit this entirely.                                                                                                                 |
-| `onSlice` | You want to verify, on your own real traffic, that this task is actually staying under `timeSliceMs`. Called with `(durationMs, processed)` at every yield — and unlike the dev-only warnings below, it ships in production.                                                                                           |
+| `onSlice` | You want to verify, on your own real traffic, that this task is actually staying under `timeSliceMs`. Called with `(durationMs, processed)` at every yield — and unlike the dev-only warnings below, it ships in production. If it throws, the error is reported and the work carries on.                              |
 | `onYield` | Pairs with `onSlice`: called right after each yield resolves and work is about to resume.                                                                                                                                                                                                                              |
 | `signal`  | Something else should be able to cancel this task — a parent component unmounting its own controller, a request timeout. An `AbortSignal` aborting is equivalent to calling `cancel()`, and its `reason` shows up on `task.reason`, distinguishable from a direct `cancel()` call (which leaves `reason` `undefined`). |
 
@@ -224,22 +227,23 @@ virtualization), and answers to common questions.
 
 ## In production
 
-| What             | Supported                      | Proven by                                                |
-| ---------------- | ------------------------------ | -------------------------------------------------------- |
-| React            | 18 and 19                      | the whole test suite runs on both majors                 |
-| Node             | 18, 20, 22, 24                 | the packed tarball is imported and required on each      |
-| TypeScript       | 5.0 to 7                       | the published declarations compile at both ends          |
-| Module systems   | ESM and CommonJS               | separate builds and declarations, both loaded in CI      |
-| Resolution       | bundler, NodeNext, node10      | `publint` and `are-the-types-wrong` run over the tarball |
-| Browsers         | anything with `MessageChannel` | yielding measured in real Chromium and WebKit            |
-| Server rendering | yes                            | both hooks render an idle state and run nothing          |
+| What              | Supported                      | Proven by                                                  |
+| ----------------- | ------------------------------ | ---------------------------------------------------------- |
+| React             | 18 and 19                      | the whole test suite runs on both majors                   |
+| Node              | 18, 20, 22, 24                 | the packed tarball is imported and required on each        |
+| TypeScript        | 5.0 to 7                       | the published declarations compile at both ends            |
+| Module systems    | ESM and CommonJS               | separate builds and declarations, both loaded in CI        |
+| Resolution        | bundler, NodeNext, node10      | `publint` and `are-the-types-wrong` run over the tarball   |
+| Browsers          | anything with `MessageChannel` | yielding measured in real Chromium, Firefox and WebKit     |
+| Server rendering  | yes                            | both hooks render an idle state and run nothing            |
+| Server Components | importable                     | `'use client'` on the hooks' entry, checked in every build |
 
 Dropping any of these is a breaking change; [SUPPORT.md](SUPPORT.md) has the
 versioning rules.
 
 **Size**, minified and brotli-compressed, with no dependencies of its own:
-`useChunkedTask` 2.41 kB, `useDeferredTask` 2.19 kB, `createChunkScheduler`
-without React 1.81 kB, everything together 3.03 kB. CI fails if a change pushes
+`useChunkedTask` 2.6 kB, `useDeferredTask` 2.32 kB, `createChunkScheduler`
+without React 2 kB, everything together 3.24 kB. CI fails if a change pushes
 any of them over budget.
 
 Bundlers that set the `production` export condition — webpack, Vite, Rspack,
@@ -255,10 +259,26 @@ arrives after unmount, and `settled` resolves exactly once and never rejects —
 even when a subscriber throws. That error is reported as uncaught, the way a
 throwing event listener's is, and every other subscriber still hears every
 update; in Node, as with any uncaught exception, it ends the process unless you
-handle `uncaughtException`. The loop allocates nothing per item.
+handle `uncaughtException`. A throwing `onSlice` or `onYield` is reported the
+same way and the work carries on. `items` is read in place, so pass a new array
+rather than changing the one a task is running over: one that shrinks ends the
+task as an `error` (a `RangeError`) instead of handing `processItem` an item
+that isn't there, and items added to it are not processed. The loop allocates
+nothing per item.
+
+**Server Components.** The hooks run only in Client Components, like any hook,
+but the package is safe to have in a server module graph: `react-inp-chunker`
+carries a `'use client'` directive, so a module that reaches it from server
+code (a barrel file shared with Client Components, say) gets a client reference
+instead of breaking the build. `react-inp-chunker/core` has no React in it and
+no directive, and is safe to import and run in server code.
 
 **Supply chain.** Published from CI through npm Trusted Publishing, so no
-long-lived token exists to leak, with signed provenance you can verify yourself:
+long-lived token exists to leak. The job that holds the publishing credential
+installs nothing and runs no package scripts: it publishes the tarball a
+separate, read-only job built and verified, checked by its SHA-256. Each
+release carries npm provenance and a signed GitHub attestation, which you can
+verify yourself:
 
 ```sh
 npm audit signatures
@@ -269,8 +289,9 @@ gh attestation verify "$(npm pack react-inp-chunker --silent)" \
 GitHub Actions are pinned to commit SHAs, CI fails on a known vulnerability at
 any severity, and there are no runtime dependencies to audit. Every
 [release](https://github.com/suprabhat02/react-inp-chunker/releases) also
-carries a CycloneDX SBOM covering the full build-time tree, for feeding into
-your own vulnerability-management tooling.
+carries the published tarball, its Sigstore signature bundle and a CycloneDX
+SBOM covering the full build-time tree, for feeding into your own
+vulnerability-management tooling.
 
 ## Quality
 

@@ -1,4 +1,5 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
+import { memo, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { useChunkedTask } from '../../src/react/useChunkedTask.js';
@@ -473,5 +474,118 @@ describe('useChunkedTask() — label', () => {
     } finally {
       consoleWithStamp.timeStamp = original;
     }
+  });
+});
+
+describe('useChunkedTask() — callbacks changed while the task runs', () => {
+  // React's native useEffectEvent gives a new function identity on every
+  // render; the engine keeps the one it was handed when the effect ran.
+  // These pin that it still calls the *latest* callback — natively on
+  // React 19.2+, through the fallback on React 18 — without a restart. The
+  // task is paused around the change so the result doesn't depend on how
+  // far it got before the re-render landed.
+  const items = Array.from({ length: 40 }, (_, i) => i);
+
+  it('runs the latest processItem for the remaining items, without restarting', async () => {
+    const { result, rerender } = renderHook(
+      ({ factor }: { factor: number }) =>
+        useChunkedTask(
+          items,
+          (x: number) => {
+            spin(2);
+            return x * factor;
+          },
+          { timeSliceMs: 0.0001 },
+        ),
+      { initialProps: { factor: 1 } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.processed).toBeGreaterThan(0);
+    });
+    act(() => {
+      result.current.pause();
+    });
+    await waitFor(() => {
+      expect(result.current.isPaused).toBe(true);
+    });
+    const processedBefore = result.current.processed;
+    expect(processedBefore).toBeLessThan(items.length);
+
+    rerender({ factor: 1000 });
+    act(() => {
+      result.current.resume();
+    });
+    await waitFor(() => {
+      expect(result.current.isDone).toBe(true);
+    });
+
+    const results = result.current.results ?? [];
+    expect(results).toHaveLength(items.length);
+    // No restart: the items done before the change kept their first result…
+    expect(results[0]).toBe(0);
+    expect(results[1]).toBe(1);
+    // …and everything after it ran the latest closure.
+    expect(results.at(-1)).toBe((items.length - 1) * 1000);
+  });
+
+  it('runs the latest onItem and onSlice from a component wrapped in memo', async () => {
+    const seen: string[] = [];
+    const slices: string[] = [];
+    const controls: {
+      current?: { pause: () => void; resume: () => void; isPaused: boolean };
+    } = {};
+    let setTag: (tag: string) => void = () => undefined;
+
+    const Worker = memo(function Worker({ tag }: { tag: string }) {
+      controls.current = useChunkedTask(
+        items,
+        (x: number) => {
+          spin(2);
+          return x;
+        },
+        {
+          timeSliceMs: 0.0001,
+          onItem: () => {
+            seen.push(tag);
+          },
+          onSlice: () => {
+            slices.push(tag);
+          },
+        },
+      );
+      return null;
+    });
+
+    function Parent() {
+      const [tag, update] = useState('first');
+      setTag = update;
+      return <Worker tag={tag} />;
+    }
+
+    render(<Parent />);
+    await waitFor(() => {
+      expect(seen.length).toBeGreaterThan(0);
+    });
+    act(() => {
+      controls.current?.pause();
+    });
+    await waitFor(() => {
+      expect(controls.current?.isPaused).toBe(true);
+    });
+    expect(seen.length).toBeLessThan(items.length);
+
+    act(() => {
+      setTag('second');
+    });
+    act(() => {
+      controls.current?.resume();
+    });
+    await waitFor(() => {
+      expect(seen).toHaveLength(items.length);
+    });
+    expect(seen[0]).toBe('first');
+    expect(seen.at(-1)).toBe('second');
+    expect(slices.at(-1)).toBe('second');
   });
 });

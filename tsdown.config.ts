@@ -24,6 +24,26 @@ const entry = {
   'core/index': 'src/core/index.ts',
 };
 
+/**
+ * Marks the React entry — and only it — as client code for React Server
+ * Components. The hooks need state and effects, so a Server Component that
+ * imports them must get a client reference instead of running them, which
+ * is what this directive tells Next.js App Router and every other RSC
+ * bundler. `react-inp-chunker/core` and the shared chunks stay unmarked:
+ * the engine has no React in it and is fine to import anywhere.
+ *
+ * Only on JavaScript: a directive in a declaration file is a statement in
+ * an ambient context, which TypeScript rejects.
+ */
+const USE_CLIENT = "'use client';";
+
+function clientDirective(chunk: {
+  readonly isEntry: boolean;
+  readonly fileName: string;
+}): string {
+  return chunk.isEntry && /^index\.c?js$/.test(chunk.fileName) ? USE_CLIENT : '';
+}
+
 const shared = {
   entry,
   format: ['esm', 'cjs'],
@@ -31,6 +51,7 @@ const shared = {
   sourcemap: true,
   // react/react-dom are peer deps; never bundle them into the package.
   deps: { neverBundle: ['react', 'react-dom'] },
+  outputOptions: { banner: clientDirective },
 } satisfies Partial<UserConfig>;
 
 /**

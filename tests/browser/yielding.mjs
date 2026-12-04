@@ -2,13 +2,19 @@
 //
 // jsdom has no renderer, no input queue and no scheduler.yield(), so the
 // unit suite can only prove the engine's bookkeeping. These run the built
-// package in real engines — Chromium for the scheduler.yield() path, WebKit
-// for the MessageChannel fallback — and measure how long a high-priority
-// task has to wait while the engine is working. That wait is the thing the
-// library exists to bound.
+// package in real engines — Chromium and Firefox for the scheduler.yield()
+// path (Firefox being the one engine with scheduler.yield() but no
+// isInputPending()), WebKit for the MessageChannel fallback — and measure
+// two waits while the engine is working:
+//
+//  - input delay: real clicks, dispatched by the browser driver, timed from
+//    the event's own timestamp to its handler. This is the part of
+//    Interaction to Next Paint the library exists to bound.
+//  - ordinary-task delay: how late a plain timer runs, standing in for the
+//    rest of the page (timers, network callbacks, messages).
 //
 //   npm run test:browser                  # whatever BROWSERS says, default chromium
-//   BROWSERS=chromium,webkit npm run test:browser
+//   BROWSERS=chromium,firefox,webkit npm run test:browser
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -23,9 +29,19 @@ const browsers = (process.env['BROWSERS'] ?? 'chromium').split(',').filter(Boole
 const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <title>react-inp-chunker browser tests</title>
-<body><script type="module">
+<body style="margin:0"><div id="target" style="width:100vw;height:100vh"></div>
+<script type="module">
   import * as lib from '/dist/core/index.js';
   window.lib = lib;
+  // Every click's handler time, in wall-clock milliseconds, with the phase
+  // it landed in. Paired in Node with the time each click was sent: the
+  // only clock both sides share. (event.timeStamp won't do: Firefox stamps
+  // a driver-synthesized event when it is dispatched, not when it arrived.)
+  window.phase = null;
+  window.inputEvents = [];
+  document.getElementById('target').addEventListener('pointerdown', () => {
+    window.inputEvents.push({ phase: window.phase, at: Date.now() });
+  });
   window.ready = true;
 </script></body>`;
 
@@ -106,14 +122,10 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
   };
 
   const PROBE_INTERVAL_MS = 4;
-  // The probe must keep working even when scheduler is hidden above, so it
-  // reads from the saved reference rather than the global.
-  const probeScheduler = hideSchedulerYield ? hiddenScheduler : globalThis.scheduler;
-  const canPostTask = typeof probeScheduler?.postTask === 'function';
 
   /**
-   * A probe at the priority input gets: it cannot run until whatever holds
-   * the thread lets go, so how late it runs is the input delay.
+   * An ordinary task, every few milliseconds: how late it runs is how long
+   * the rest of the page — timers, network callbacks, messages — waits.
    */
   function startProbe() {
     let stopped = false;
@@ -121,18 +133,11 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
     const schedule = () => {
       if (stopped) return;
       const due = performance.now() + PROBE_INTERVAL_MS;
-      const run = () => {
+      setTimeout(() => {
         if (stopped) return;
         worst = Math.max(worst, performance.now() - due);
         schedule();
-      };
-      if (canPostTask) {
-        probeScheduler
-          .postTask(run, { priority: 'user-blocking', delay: PROBE_INTERVAL_MS })
-          .catch(() => undefined);
-      } else {
-        setTimeout(run, PROBE_INTERVAL_MS);
-      }
+      }, PROBE_INTERVAL_MS);
     };
     schedule();
     return () => {
@@ -150,10 +155,14 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
   const stopBlockingProbe = startProbe();
   const blockingStarted = performance.now();
   await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  // Marked only now, as the long task starts: a click handled during the
+  // wait above was never blocked.
+  window.phase = 'blocking';
   for (const _item of items) burn(perItemMs);
   const blockingMs = performance.now() - blockingStarted;
   await new Promise((resolve) => setTimeout(resolve, 50));
   const blockingWorstDelay = stopBlockingProbe();
+  window.phase = null;
 
   // Chunked: the same work through the engine.
   let schedulerYieldCalls = 0;
@@ -173,6 +182,7 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
     }
   };
 
+  window.phase = 'chunked';
   const stopChunkedProbe = startProbe();
   const chunkedStarted = performance.now();
   const engine = createChunkScheduler({
@@ -186,6 +196,7 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
   const chunkedMs = performance.now() - chunkedStarted;
   await new Promise((resolve) => setTimeout(resolve, 50));
   const chunkedWorstDelay = stopChunkedProbe();
+  window.phase = null;
 
   // Read while the environment is still the one under test: restoring the
   // scheduler first would report what this browser can do, not what the
@@ -208,12 +219,104 @@ async function measureInPage({ totalWorkMs, timeSliceMs, hideSchedulerYield }) {
     supportsSchedulerYield: schedulerYieldAvailable,
     schedulerYieldCalls,
     messageChannelCount,
-    usedPostTaskProbe: canPostTask,
   };
 }
 
+/**
+ * Whether each engine ships scheduler.yield(), as of the Playwright build CI
+ * installs. Asserted rather than read from the page: a Firefox that lost it
+ * would otherwise quietly turn the scheduler.yield() run into a second
+ * MessageChannel run. When WebKit ships it, this fails on purpose — update
+ * the entry, and the docs that say Safari lacks it.
+ */
+const SHIPS_SCHEDULER_YIELD = { chromium: true, firefox: true, webkit: false };
+
 /** A long task by the browser's own definition: past this, input waits. */
 const LONG_TASK_MS = 50;
+
+/**
+ * The input-delay bound, per engine. The browser's own long-task threshold
+ * wherever the driver can deliver a click without help from the page's main
+ * thread. Firefox's driver can't: its clicks pass through the same busy
+ * content-process thread, so each measured delay includes delivery that an
+ * idle baseline doesn't capture (observed: 4–68 ms, around 35 ms typical).
+ * Its bound is looser so the test stays deterministic; the ordinary-task
+ * bound below, the same in every engine, is what catches a regression there
+ * (0.6.0 held Firefox's other tasks for 99–169 ms).
+ */
+const INPUT_BOUND_MS = {
+  chromium: LONG_TASK_MS,
+  webkit: LONG_TASK_MS,
+  firefox: 2 * LONG_TASK_MS,
+};
+
+/**
+ * How long other tasks may wait behind the work: the default
+ * paintIntervalMs (33 ms) the engine allows itself between ordinary-task
+ * yields, plus one slice and headroom for a loaded CI runner.
+ */
+const ORDINARY_TASK_BOUND_MS = 80;
+
+/**
+ * How long a click takes to reach its handler on an idle page: the driver's
+ * own delivery time, which every measured input delay includes and which
+ * has nothing to do with the work. The median of a few clicks: in Firefox
+ * this is tens of milliseconds, with the odd outlier far above.
+ */
+async function idleInputDelay(page) {
+  await page.evaluate(() => {
+    window.inputEvents = [];
+    window.phase = 'idle';
+  });
+  const sentAt = [];
+  for (let i = 0; i < 6; i++) {
+    sentAt.push(Date.now());
+    await page.mouse.click(40, 40);
+    await page.waitForTimeout(30);
+  }
+  const events = await page.evaluate(() => {
+    window.phase = null;
+    return window.inputEvents;
+  });
+  const delays = events
+    .map((event, index) => event.at - sentAt[index])
+    .sort((a, b) => a - b);
+  return delays[Math.floor(delays.length / 2)];
+}
+
+/**
+ * Clicks the page every few tens of milliseconds until `work` settles, and
+ * adds each click's input delay, per phase, to what `work` measured: from
+ * the moment the click was sent to the moment its handler ran.
+ */
+async function clickWhile(page, work) {
+  let finished = false;
+  const measuring = work.finally(() => {
+    finished = true;
+  });
+  const sentAt = [];
+  await page.evaluate(() => {
+    window.inputEvents = [];
+  });
+  await page.waitForTimeout(30);
+  while (!finished) {
+    sentAt.push(Date.now());
+    await page.mouse.click(40, 40);
+    await page.waitForTimeout(40);
+  }
+  const measured = await measuring;
+  const events = await page.evaluate(() => window.inputEvents);
+  assert.equal(events.length, sentAt.length, 'every click reached the page');
+  const delays = { blocking: [], chunked: [], idle: [] };
+  events.forEach((event, index) => {
+    if (event.phase !== null) delays[event.phase].push(event.at - sentAt[index]);
+  });
+  return {
+    ...measured,
+    blockingInputDelays: delays.blocking,
+    chunkedInputDelays: delays.chunked,
+  };
+}
 
 async function runFor(browserName, url) {
   const browser = await playwright[browserName].launch();
@@ -224,43 +327,83 @@ async function runFor(browserName, url) {
     await page.goto(url);
     await page.waitForFunction(() => window.ready === true);
 
+    const deliveryMs = await idleInputDelay(page);
+
     for (const hideSchedulerYield of [false, true]) {
-      const measured = await page.evaluate(measureInPage, {
-        totalWorkMs: 600,
-        timeSliceMs: 5,
-        hideSchedulerYield,
-      });
+      const measured = await clickWhile(
+        page,
+        page.evaluate(measureInPage, {
+          totalWorkMs: 600,
+          timeSliceMs: 5,
+          hideSchedulerYield,
+        }),
+      );
       assert.deepEqual(pageErrors, [], 'the page threw');
-      check(browserName, browser.version(), measured, hideSchedulerYield);
+      check(
+        browserName,
+        browser.version(),
+        { ...measured, deliveryMs },
+        hideSchedulerYield,
+      );
     }
   } finally {
     await browser.close();
   }
 }
 
+function worstOf(delays) {
+  return delays.length === 0 ? '–' : Math.max(...delays).toFixed(0);
+}
+
 function check(browserName, browserVersion, measured, hideSchedulerYield) {
   const report = [
     `  work ran chunked in ${measured.chunkedMs.toFixed(0)}ms, unchunked in ${measured.blockingMs.toFixed(0)}ms`,
-    `  worst input delay: ${measured.chunkedWorstDelay.toFixed(0)}ms chunked, ${measured.blockingWorstDelay.toFixed(0)}ms unchunked`,
+    `  worst input delay: ${worstOf(measured.chunkedInputDelays)}ms chunked, ${worstOf(measured.blockingInputDelays)}ms unchunked (clicks: ${String(measured.chunkedInputDelays.length)}, ${String(measured.blockingInputDelays.length)})`,
+    `  click delivery on an idle page: ${measured.deliveryMs.toFixed(0)}ms`,
+    `  worst ordinary-task delay: ${measured.chunkedWorstDelay.toFixed(0)}ms chunked, ${measured.blockingWorstDelay.toFixed(0)}ms unchunked`,
     `  strategy: ${measured.strategy} (scheduler.yield calls: ${measured.schedulerYieldCalls}, MessageChannels: ${measured.messageChannelCount})`,
   ].join('\n');
+
+  if (!hideSchedulerYield && browserName in SHIPS_SCHEDULER_YIELD) {
+    assert.equal(
+      measured.supportsSchedulerYield,
+      SHIPS_SCHEDULER_YIELD[browserName],
+      `${browserName} ${browserVersion}: scheduler.yield() is ${measured.supportsSchedulerYield ? 'present' : 'missing'}, expected the opposite`,
+    );
+  }
 
   // The work actually happened, both times.
   assert.equal(measured.status, 'done');
   assert.equal(measured.processed, 400);
 
-  // The promise: while the engine works, a user-blocking task still runs
-  // promptly. The bound is the browser's own long-task threshold.
+  // Enough clicks landed in each run for the worst one to mean something.
   assert.ok(
-    measured.chunkedWorstDelay < LONG_TASK_MS,
-    `chunked run blocked input for ${measured.chunkedWorstDelay.toFixed(0)}ms, expected under ${LONG_TASK_MS}ms\n${report}`,
+    measured.chunkedInputDelays.length >= 3,
+    `too few clicks landed to measure input delay\n${report}`,
   );
 
-  // And the control: the same work unchunked really does block, so the
-  // measurement above is measuring something.
+  // The promise: while the engine works, input is handled promptly. The
+  // bound is the browser's own long-task threshold (see INPUT_BOUND_MS), on
+  // top of the time the driver needs to deliver a click to an idle page.
+  const chunkedInput = Math.max(...measured.chunkedInputDelays);
+  const inputBound = (INPUT_BOUND_MS[browserName] ?? LONG_TASK_MS) + measured.deliveryMs;
+  assert.ok(
+    chunkedInput < inputBound,
+    `chunked run delayed input by ${chunkedInput.toFixed(0)}ms, expected under ${inputBound.toFixed(0)}ms\n${report}`,
+  );
+  // And the rest of the page is never held for long either.
+  assert.ok(
+    measured.chunkedWorstDelay < ORDINARY_TASK_BOUND_MS,
+    `chunked run held other tasks for ${measured.chunkedWorstDelay.toFixed(0)}ms, expected under ${ORDINARY_TASK_BOUND_MS}ms\n${report}`,
+  );
+
+  // And the control: the same work unchunked really does hold the thread,
+  // so the measurements above are measuring something. (Checked through the
+  // timer, not a click: the driver can't reliably land a click in the middle
+  // of a long task, and the timer always lands.)
   assert.ok(
     measured.blockingWorstDelay > 3 * LONG_TASK_MS,
-    `unchunked run only blocked input for ${measured.blockingWorstDelay.toFixed(0)}ms, so this test is not measuring what it claims\n${report}`,
+    `unchunked run only held other tasks for ${measured.blockingWorstDelay.toFixed(0)}ms, so this test is not measuring what it claims\n${report}`,
   );
 
   // The engine picked the best primitive this engine offers, and actually

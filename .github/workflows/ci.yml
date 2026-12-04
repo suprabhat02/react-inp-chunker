@@ -209,13 +209,14 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Install browsers
-        run: npx playwright install --with-deps chromium webkit
+        run: npx playwright install --with-deps chromium firefox webkit
       # jsdom cannot prove that the main thread was ever given back. These
-      # run in real engines: Chromium for the scheduler.yield() path, WebKit
-      # for the MessageChannel fallback.
-      - name: Yielding behaviour in Chromium and WebKit
+      # run in real engines: Chromium and Firefox for the scheduler.yield()
+      # path (Firefox has it without isInputPending(), a combination nothing
+      # else covers), WebKit for the MessageChannel fallback.
+      - name: Yielding behaviour in Chromium, Firefox and WebKit
         run: npm run test:browser
-        # The script defaults to Chromium alone, so without this the WebKit
-        # installed above was never launched.
+        # The script defaults to Chromium alone, so without this the other
+        # engines installed above are never launched.
         env:
-          BROWSERS: chromium,webkit
+          BROWSERS: chromium,firefox,webkit

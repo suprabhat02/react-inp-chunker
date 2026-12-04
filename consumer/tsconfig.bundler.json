@@ -13,5 +13,5 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["index.ts"]
+  "include": ["index.ts", "types.ts"]
 }

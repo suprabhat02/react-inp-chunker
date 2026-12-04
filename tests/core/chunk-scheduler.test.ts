@@ -931,3 +931,193 @@ describe('createChunkScheduler() — defects found in review', () => {
     expect(processItem).toHaveBeenCalledTimes(5);
   });
 });
+
+describe('createChunkScheduler() — an items array changed under a running task', () => {
+  it('ends as a RangeError, never handing processItem an item that no longer exists', async () => {
+    const items = [1, 2, 3, 4, 5, 6];
+    const seen: unknown[] = [];
+    const scheduler = createChunkScheduler({
+      items,
+      processItem: (item: number, index: number) => {
+        if (index === 1) items.length = 2;
+        seen.push(item);
+        return item * 10;
+      },
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+
+    expect(result.status).toBe('error');
+    expect(result.error).toBeInstanceOf(RangeError);
+    expect((result.error as Error).message).toContain('items shrank to 2');
+    expect(seen).toEqual([1, 2]);
+    expect(result.results).toEqual([10, 20]);
+    expect(scheduler.getSnapshot()).toMatchObject({
+      status: 'error',
+      processed: 2,
+      total: 6,
+    });
+  });
+
+  it('catches an array shrunk between slices, not only by processItem', async () => {
+    const items = Array.from({ length: 20 }, (_, i) => i);
+    const seen: unknown[] = [];
+    const scheduler = createChunkScheduler({
+      items,
+      processItem: (item: number) => {
+        seen.push(item);
+        return item;
+      },
+      timeSliceMs: 0.0001,
+      onSlice: (_ms, processed) => {
+        if (processed === 3) items.length = 3;
+      },
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+    expect(result.status).toBe('error');
+    expect(seen).toEqual([0, 1, 2]);
+    expect(seen).not.toContain(undefined);
+  });
+
+  it('processes only the items it started with when the array grows, and warns once in development', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const items = [1, 2, 3];
+    const scheduler = createChunkScheduler({
+      items,
+      processItem: (item: number, index: number) => {
+        if (index === 0) items.push(4, 5);
+        return item;
+      },
+      timeSliceMs: 0.0001,
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+    expect(result).toEqual({ status: 'done', results: [1, 2, 3] });
+    const growth = warn.mock.calls.filter((call) =>
+      String(call[0]).includes('items grew'),
+    );
+    expect(growth).toHaveLength(1);
+    expect(String(growth[0]?.[0])).toContain('items grew from 3 to 5');
+  });
+});
+
+describe('createChunkScheduler() — throwing telemetry callbacks', () => {
+  it('reports a throwing onSlice and finishes the work anyway', async () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal('reportError', (error: unknown) => reported.push(error));
+    const bug = new Error('telemetry bug');
+    const scheduler = createChunkScheduler({
+      items: Array.from({ length: 20 }, (_, i) => i),
+      processItem: (x: number) => x,
+      timeSliceMs: 0.0001,
+      onSlice: () => {
+        throw bug;
+      },
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+    expect(result.status).toBe('done');
+    expect(result.results).toHaveLength(20);
+    expect(reported.length).toBeGreaterThan(0);
+    expect(reported.every((error) => error === bug)).toBe(true);
+  });
+
+  it('reports a throwing onYield and finishes the work anyway', async () => {
+    const reported: unknown[] = [];
+    vi.stubGlobal('reportError', (error: unknown) => reported.push(error));
+    const scheduler = createChunkScheduler({
+      items: Array.from({ length: 20 }, (_, i) => i),
+      processItem: (x: number) => x,
+      timeSliceMs: 0.0001,
+      onYield: () => {
+        throw new Error('telemetry bug');
+      },
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+    expect(result.status).toBe('done');
+    expect(result.results).toHaveLength(20);
+    expect(reported.length).toBeGreaterThan(0);
+  });
+
+  it('ends as an error carrying what onError threw, not the item error', async () => {
+    const handlerBug = new Error('handler');
+    const scheduler = createChunkScheduler({
+      items: [1, 2],
+      processItem: () => {
+        throw new Error('item');
+      },
+      onError: () => {
+        throw handlerBug;
+      },
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+    expect(result.status).toBe('error');
+    expect(result.error).toBe(handlerBug);
+  });
+});
+
+describe('createChunkScheduler() — the skipped list', () => {
+  it('copies it only when a skip was added, so snapshots share one array until then', async () => {
+    const items = Array.from({ length: 60 }, (_, i) => i);
+    const arrays = new Set<readonly unknown[]>();
+    const lengths = new Set<number>();
+    let snapshots = 0;
+    const scheduler = createChunkScheduler({
+      items,
+      processItem: (x: number) => {
+        if (x < 10) throw new Error(`bad ${String(x)}`);
+        return x;
+      },
+      onError: () => 'skip',
+      timeSliceMs: 0.0001, // a slice (and a snapshot) per item
+    });
+    scheduler.subscribe(() => {
+      const { skipped } = scheduler.getSnapshot();
+      snapshots += 1;
+      if (skipped !== undefined) {
+        arrays.add(skipped);
+        lengths.add(skipped.length);
+      }
+    });
+    scheduler.start();
+    const result = await scheduler.settled;
+
+    expect(result.skipped).toHaveLength(10);
+    // Many more snapshots than skips, but one array per distinct length.
+    expect(snapshots).toBeGreaterThan(40);
+    expect(arrays.size).toBe(lengths.size);
+    expect(arrays.size).toBeLessThanOrEqual(10);
+    // The settled result shares the final copy with the final snapshot.
+    expect(result.skipped).toBe(scheduler.getSnapshot().skipped);
+  });
+
+  it('never changes an array a snapshot already handed out', async () => {
+    const scheduler = createChunkScheduler({
+      items: [0, 1, 2, 3, 4],
+      processItem: () => {
+        throw new Error('bad');
+      },
+      onError: () => 'skip',
+      timeSliceMs: 0.0001,
+    });
+    const handedOut: (readonly unknown[])[] = [];
+    scheduler.subscribe(() => {
+      const { skipped } = scheduler.getSnapshot();
+      if (skipped !== undefined && handedOut.at(-1) !== skipped) handedOut.push(skipped);
+    });
+    const lengthsWhenSeen: number[] = [];
+    scheduler.subscribe(() => {
+      const { skipped } = scheduler.getSnapshot();
+      if (skipped !== undefined) lengthsWhenSeen.push(skipped.length);
+    });
+    scheduler.start();
+    await scheduler.settled;
+    expect(handedOut.length).toBeGreaterThan(1);
+    // Each array still has the length it had when it was first seen.
+    const firstSeen = [...new Set(lengthsWhenSeen)];
+    expect(handedOut.map((array) => array.length)).toEqual(firstSeen);
+  });
+});

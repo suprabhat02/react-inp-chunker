@@ -7,12 +7,13 @@
  * layer on top of this.
  *
  * Strategy, in priority order:
- *  1. `scheduler.yield()` — the purpose-built API (Baseline across Chromium
- *     and Firefox as of 2026; continuations resume ahead of same-priority
- *     work queued elsewhere on the page).
+ *  1. `scheduler.yield()` — the purpose-built API (Chromium 129+ and
+ *     Firefox 142+; not in Safari as of late 2026, so the fallbacks below
+ *     still carry every iOS user). Continuations resume ahead of
+ *     same-priority work queued elsewhere on the page.
  *  2. `MessageChannel` — posts a message to a dedicated port and resolves on
  *     delivery. Not clamped to the ~4ms floor `setTimeout` gets once timers
- *     are nested, so it yields sooner than (2).
+ *     are nested, so it yields sooner than (3).
  *  3. `setTimeout(0)` — universally available, the floor of the floor.
  *
  * Every feature check below is written so it can never throw on a global
