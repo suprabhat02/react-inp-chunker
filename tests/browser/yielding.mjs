@@ -235,6 +235,22 @@ const SHIPS_SCHEDULER_YIELD = { chromium: true, firefox: true, webkit: false };
 const LONG_TASK_MS = 50;
 
 /**
+ * The input-delay bound, per engine. The browser's own long-task threshold
+ * wherever the driver can deliver a click without help from the page's main
+ * thread. Firefox's driver can't: its clicks pass through the same busy
+ * content-process thread, so each measured delay includes delivery that an
+ * idle baseline doesn't capture (observed: 4–68 ms, around 35 ms typical).
+ * Its bound is looser so the test stays deterministic; the ordinary-task
+ * bound below, the same in every engine, is what catches a regression there
+ * (0.6.0 held Firefox's other tasks for 99–169 ms).
+ */
+const INPUT_BOUND_MS = {
+  chromium: LONG_TASK_MS,
+  webkit: LONG_TASK_MS,
+  firefox: 2 * LONG_TASK_MS,
+};
+
+/**
  * How long other tasks may wait behind the work: the default
  * paintIntervalMs (33 ms) the engine allows itself between ordinary-task
  * yields, plus one slice and headroom for a loaded CI runner.
@@ -367,10 +383,10 @@ function check(browserName, browserVersion, measured, hideSchedulerYield) {
   );
 
   // The promise: while the engine works, input is handled promptly. The
-  // bound is the browser's own long-task threshold, on top of the time the
-  // driver needs to deliver a click to an idle page.
+  // bound is the browser's own long-task threshold (see INPUT_BOUND_MS), on
+  // top of the time the driver needs to deliver a click to an idle page.
   const chunkedInput = Math.max(...measured.chunkedInputDelays);
-  const inputBound = LONG_TASK_MS + measured.deliveryMs;
+  const inputBound = (INPUT_BOUND_MS[browserName] ?? LONG_TASK_MS) + measured.deliveryMs;
   assert.ok(
     chunkedInput < inputBound,
     `chunked run delayed input by ${chunkedInput.toFixed(0)}ms, expected under ${inputBound.toFixed(0)}ms\n${report}`,
