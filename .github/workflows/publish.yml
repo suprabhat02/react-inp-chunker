@@ -52,7 +52,12 @@ jobs:
       - name: Check the tag is a release of main
         env:
           TAG: ${{ github.event.release.tag_name }}
-        run: node scripts/check-release-tag.mjs "$TAG"
+        # Re-fetch the tag itself: checking out a tag can leave a lightweight
+        # ref where the annotated tag object should be, and the check below
+        # tells the two apart. The repository is public, so no credential.
+        run: |
+          git fetch --no-tags --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          node scripts/check-release-tag.mjs "$TAG"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
