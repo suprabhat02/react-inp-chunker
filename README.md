@@ -44,13 +44,16 @@ Two things on top of that, both measured in the
   browser paints, so a first slice run straight away would sit between the
   click and its frame. A task started any other way gets its first frame at
   most one slice late.
-- **The page keeps painting.** `scheduler.yield()` resumes the work ahead of
-  other tasks — in Chromium, ahead of rendering too, so on its own the page
-  would paint only about every 100 ms while the work runs. Once
-  `paintIntervalMs` (33 ms by default) has passed without a frame, the task
-  yields through an ordinary task instead, which waits behind the due frame.
-  It never waits on a frame itself, so a hidden tab, a throttled iframe or a
-  test with faked timers can't stall it.
+- **The page keeps painting, and keeps working.** `scheduler.yield()` resumes
+  the work ahead of other tasks — in Chromium, ahead of rendering too, so on
+  its own the page would paint only about every 100 ms while the work runs; in
+  Firefox, ahead of timers and messages even while it paints. Once
+  `paintIntervalMs` (33 ms by default) has passed without a frame, or without
+  the task making way for other tasks, it yields through an ordinary task
+  instead, which waits behind the due frame and whatever is queued. It never
+  waits on a frame itself, so a hidden tab, a throttled iframe or a test with
+  faked timers can't stall it, and a `scheduler.yield()` that never comes back
+  — which Firefox can do — is abandoned after the same interval.
 
 No dependencies beyond React. The scheduling engine (`react-inp-chunker/core`)
 doesn't import React at all, so it also works in plain TypeScript, a Web Worker or
@@ -107,11 +110,11 @@ item. Your component re-renders with progress once per slice, not once per item.
 
 Three options exist for work at the extremes, and most code needs none of them:
 
-| Option                    | Default | Use it when                                                                                                                                                                                                                                                                                                                               |
-| ------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `batchSize: number`       | `1`     | An item takes nanoseconds, so reading the clock costs more than the work. A slice may then overrun its budget by up to `batchSize` items — that is the whole trade.                                                                                                                                                                       |
-| `collectResults: boolean` | `true`  | You already take results through `onItem` and don't want a million-entry array retained. `results` settles as an empty array.                                                                                                                                                                                                             |
-| `paintIntervalMs: number` | `33`    | Something on screen animates while the work runs and needs more than ~30 frames a second (lower it; `0` always yields behind rendering), or nothing on screen changes and you want the last few percent of throughput (`Infinity`: Chromium then paints about every 100 ms while the task runs, though input is still answered promptly). |
+| Option                    | Default | Use it when                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `batchSize: number`       | `1`     | An item takes nanoseconds, so reading the clock costs more than the work. A slice may then overrun its budget by up to `batchSize` items — that is the whole trade.                                                                                                                                                                                            |
+| `collectResults: boolean` | `true`  | You already take results through `onItem` and don't want a million-entry array retained. `results` settles as an empty array.                                                                                                                                                                                                                                  |
+| `paintIntervalMs: number` | `33`    | Something on screen animates while the work runs and needs more than ~30 frames a second (lower it; `0` always yields behind rendering), or nothing on screen changes and you want the last few percent of throughput (`Infinity`: Chromium then paints about every 100 ms while the task runs, and in Firefox timers and other tasks wait until it finishes). |
 
 Three more exist for running this against data you don't fully trust, or in production:
 
@@ -239,8 +242,8 @@ Dropping any of these is a breaking change; [SUPPORT.md](SUPPORT.md) has the
 versioning rules.
 
 **Size**, minified and brotli-compressed, with no dependencies of its own:
-`useChunkedTask` 2.5 kB, `useDeferredTask` 2.22 kB, `createChunkScheduler`
-without React 1.91 kB, everything together 3.15 kB. CI fails if a change pushes
+`useChunkedTask` 2.6 kB, `useDeferredTask` 2.32 kB, `createChunkScheduler`
+without React 2 kB, everything together 3.24 kB. CI fails if a change pushes
 any of them over budget.
 
 Bundlers that set the `production` export condition — webpack, Vite, Rspack,

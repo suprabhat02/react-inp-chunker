@@ -12,6 +12,29 @@ credential away from everything that installs or runs third-party code.
 
 ### Fixed
 
+- **Firefox: input and the rest of the page now get their turn.** Adding
+  Firefox to the real-browser tests found three things wrong there, all
+  present since `scheduler.yield()` support was added:
+  - Firefox runs `scheduler.yield()` continuations ahead of timers and
+    messages even while it paints, so those waited 99–169 ms behind a
+    running task. The task now also yields through an ordinary task at
+    least every `paintIntervalMs`, frames or not: 33 ms by default.
+  - Firefox runs `MessageChannel` messages ahead of input, so the ordinary
+    yields themselves held real clicks for up to ~100 ms. While the page is
+    rendering they now go through `setTimeout` (clicks: ~17 ms); a page
+    that hasn't rendered for 100 ms — a hidden tab, a throttled iframe —
+    keeps `MessageChannel`, which isn't throttled the way timers are there.
+  - Firefox can leave a `scheduler.yield()` unresolved for seconds (7.4 s
+    measured, with rendering stopped) while the page keeps a delayed
+    user-blocking `scheduler.postTask()` chain going. Each fast yield now
+    races a `paintIntervalMs` timer; if the timer wins, the work resumes
+    and the rest of that task stops using `scheduler.yield()`.
+
+  Chromium measures the same as before on every count. In Firefox, while
+  such a stranded continuation is outstanding, the page's own
+  `scheduler.postTask()` tasks can wait until the task finishes: a Firefox
+  scheduler issue that only pages using `postTask` with a delay can hit.
+
 - **An `items` array that shrinks under a running task** no longer hands
   `processItem` `undefined` (typed as an item) and reports `done`. The task
   now ends as an `error` with a `RangeError` saying what happened. Items
@@ -42,10 +65,10 @@ credential away from everything that installs or runs third-party code.
 
 ### Changed
 
-- Size: `createChunkScheduler` 1.81 kB → 1.91 kB, `useChunkedTask` 2.41 kB →
-  2.5 kB, `useDeferredTask` 2.19 kB → 2.22 kB, for the bounds check, the
-  telemetry isolation and the shared skip list. The size budgets for the
-  first two rise by 0.1 kB to match.
+- Size: `createChunkScheduler` 1.81 kB → 2 kB, `useChunkedTask` 2.41 kB →
+  2.6 kB, `useDeferredTask` 2.19 kB → 2.32 kB, for the Firefox pacing, the
+  bounds check, the telemetry isolation and the shared skip list. The size
+  budgets rise to 2.1 kB, 2.7 kB and 2.4 kB.
 
 ### Tests
 
@@ -53,6 +76,12 @@ credential away from everything that installs or runs third-party code.
   with `scheduler.yield()` and no `isInputPending()`. The job also asserts
   which engines ship `scheduler.yield()`, so a browser losing (or Safari
   gaining) it can't silently change what is being tested.
+- The real-browser job measures input delay with real clicks from the
+  browser driver, timed from sending to the handler (net of the driver's
+  own delivery time on an idle page), instead of a user-blocking
+  `scheduler.postTask()` probe — which Firefox schedules in ways no input
+  event is. A plain timer probe now checks that the rest of the page is
+  never held longer than the pacing budget allows.
 - Type-level tests compile against the published declarations under
   TypeScript 5.0, 6 and 7: narrowing on `status`, inference from
   `processItem` into every callback, and what must not compile.
@@ -77,6 +106,11 @@ credential away from everything that installs or runs third-party code.
   never commits, tags or pushes.
 - The docs deployment grants Pages and OIDC permissions to the deploy job
   only, and no longer leaves a git credential in the build job's checkout.
+- Development dependencies: `cross-spawn`, `glob`, `minimatch` and `tar`
+  updated past newly published advisories (none ship in the package). The
+  SBOM generator moves to `@cyclonedx/cyclonedx-npm` 7, which writes
+  CycloneDX 1.7, and the optional XML validator it pulled in (with a native
+  build step and an old `tar`) is no longer installed: the SBOM is JSON.
 
 ## 0.6.0 — 2026-11-10
 
