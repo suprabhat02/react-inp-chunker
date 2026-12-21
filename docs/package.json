@@ -10,22 +10,22 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@fontsource-variable/atkinson-hyperlegible-next": "5.3.0",
-    "@fontsource-variable/geist-mono": "5.3.0",
+    "@fontsource-variable/atkinson-hyperlegible-next": "5.3.1",
+    "@fontsource-variable/geist-mono": "5.3.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-inp-chunker": "^0.6.0",
-    "react-smart-copy": "1.24.0",
-    "sugar-high": "2.6.4"
+    "react-smart-copy": "1.32.0",
+    "sugar-high": "2.8.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
-    "@types/react": "^19.3.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.1.2",
-    "oxlint": "^1.88.0",
-    "typescript": "~7.0.2",
-    "vite": "^8.3.4"
+    "@vitejs/plugin-react": "^6.3.1",
+    "oxlint": "^1.98.0",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.4"
   },
   "description": "Documentation site and playground for react-inp-chunker. Installs the published package from npm, the way any consumer would."
 }
